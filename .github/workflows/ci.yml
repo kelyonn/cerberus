@@ -10,24 +10,67 @@ permissions:
 
 jobs:
   test:
-    name: vet, test, chaos
+    name: vet, unit and scenario tests (race)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-
       - name: go vet
-        run: go vet ./...
-
-      - name: unit, scenario and randomized chaos tests (race detector on)
-        run: go test ./... -race -count=1
-
-      - name: determinism
+        run: go vet ./... && go vet -tags integration ./test/integration
+      - name: go test -race
+        run: go test ./... -race -count=1 -skip 'TestRandomized|TestLinearizability'
+      - name: determinism (D1-D4)
         run: make determinism
+
+  chaos:
+    name: randomized fault injection, 500 seeds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # -race on the drivers' own tests above; the simulator is single-goroutine,
+      # so the seed sweep runs without it for speed.
+      - run: make chaos SEEDS=500
+
+  linearizability:
+    name: linearizability (Porcupine), 500 seeds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: make linz SEEDS=500
+      - name: keep failing histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linz-failures
+          path: testdata/failures/
+
+  integration:
+    name: real processes (SIGKILL, SIGSTOP, membership)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -count=1 -tags integration -timeout 15m ./test/integration -dur=40s
+      - name: keep failing histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-failures
+          path: testdata/failures/

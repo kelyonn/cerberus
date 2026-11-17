@@ -38,6 +38,9 @@ func TestRandomized(t *testing.T) {
 	for i := 0; i < *seeds; i++ {
 		seed := *seed0 + int64(i)
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			// Seeds are fully independent clusters with no shared state, so they
+			// run in parallel; a failure still reproduces from its seed alone.
+			t.Parallel()
 			runSeed(t, seed, *steps, *nodes)
 		})
 	}

@@ -1,7 +1,8 @@
 # Binaries
 /bin/
-cerberusd
-cerberusctl
+/cerberusd
+/cerberusctl
+/cerberussim
 
 # Node data directories — logs, snapshots, hardstate
 /data/

@@ -27,10 +27,10 @@ determinism: ## D1-D4: same seed twice must produce identical state hashes
 	go test -race -run TestDeterminism -count=1 ./test/harness
 
 chaos: ## Randomized fault injection with invariant checking
-	go test -run TestRandomized -count=1 ./test/chaos -seeds=$(SEEDS) -steps=$(STEPS)
+	go test -run TestRandomized -count=1 -timeout=2h ./test/chaos -seeds=$(SEEDS) -steps=$(STEPS)
 
 linz: ## Linearizability: Porcupine over randomized fault-injected histories
-	go test -count=1 -run TestLinearizability ./test/linz -seeds=$(SEEDS)
+	go test -count=1 -timeout=2h -run TestLinearizability ./test/linz -seeds=$(SEEDS)
 
 integration: build ## 3 real processes, real gRPC, SIGKILL restarts
 	go test -count=1 -tags integration -timeout 20m ./test/integration
@@ -41,8 +41,10 @@ soak: ## Long run - 10k seeds x 50k steps of chaos, then 10k linearizability see
 	go test -run TestLinearizability -count=1 -timeout=12h ./test/linz \
 		-seeds=10000 -steps=6000
 
-bench: ## Benchmarks against the PRD section 6 targets
-	go test -run=XXX -bench=. -benchmem ./...
+bench: ## Benchmarks against the PRD section 6 targets (real servers, real fsync)
+	go test -run=XXX -bench='WriteThroughput|ReadLatency' -benchtime=20000x ./internal/server
+	go test -run=XXX -bench='LeaderFailover|SnapshotRecovery' -benchtime=5x ./internal/server
+	go test -run=XXX -bench=. -benchmem ./internal/raft ./internal/store ./internal/storage ./internal/wire
 
 lint: ## go vet + staticcheck
 	go vet ./...

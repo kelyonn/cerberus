@@ -1,0 +1,66 @@
+name: Nightly soak
+
+# 10,000 seeds x 50,000 steps of invariant-checked chaos, and 10,000 seeds of
+# linearizability checking (docs/PRD.md C1). Sharded across runners; every shard
+# prints the seed of any failure, which reproduces on its own:
+#   go test ./test/chaos -run TestRandomized -seeds=1 -seed0=<seed> -steps=50000 -v
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: >
+          go test ./test/chaos -run TestRandomized -count=1 -timeout=6h
+          -seeds=1250 -seed0=$(( ${{ matrix.shard }} * 1250 + 1 )) -steps=50000
+
+  linearizability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: >
+          go test ./test/linz -run TestLinearizability -count=1 -timeout=6h
+          -seeds=1250 -seed0=$(( ${{ matrix.shard }} * 1250 + 1 )) -steps=6000
+      - name: keep failing histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linz-failures-${{ matrix.shard }}
+          path: testdata/failures/
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -count=1 -tags integration -timeout 80m ./test/integration -dur=10m

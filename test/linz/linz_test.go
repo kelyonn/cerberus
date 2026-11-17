@@ -31,6 +31,7 @@ func TestLinearizability(t *testing.T) {
 	for i := 0; i < *seeds; i++ {
 		seed := *seed0 + int64(i)
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
 			runSeed(t, seed)
 		})
 	}
