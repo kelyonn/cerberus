@@ -42,7 +42,10 @@ func (n *Node) ReadIndex(id uint64) error {
 		return ErrReadNotReady
 	}
 
-	if n.quorum() == 1 {
+	if !n.isVoter(n.id) {
+		return &NotLeaderError{Leader: None} // a leader being removed can no longer vouch for itself
+	}
+	if len(n.conf.Voters) == 1 {
 		n.readStates = append(n.readStates, ReadState{ID: id, Index: n.log.committed})
 		return nil
 	}
@@ -73,8 +76,11 @@ func (n *Node) ackReadRound(from, round uint64) {
 func (n *Node) confirmReads() {
 	done := 0
 	for _, r := range n.reads {
-		acks := 1                   // ourselves
-		for _, p := range n.peers { // sorted: invariant I3
+		acks := 0
+		if n.isVoter(n.id) {
+			acks = 1 // ourselves
+		}
+		for _, p := range n.conf.Voters { // sorted: invariant I3
 			if p != n.id && n.ackRound[p] >= r.round {
 				acks++
 			}

@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/kelyonn/cerberus/internal/raft"
 	"github.com/kelyonn/cerberus/internal/store"
 	"github.com/kelyonn/cerberus/test/harness"
 )
@@ -54,6 +55,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		// Half the seeds compact aggressively so InstallSnapshot is a common
 		// path under faults, not a rarity.
 		SnapshotThreshold: []int{0, 0, 5, 12, 40}[rng.Intn(5)],
+		CheckQuorum:       rng.Intn(2) == 0,
 		Network: harness.NetworkConfig{
 			MinDelay: 1,
 			MaxDelay: 1 + rng.Intn(8),
@@ -62,10 +64,9 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		},
 	})
 
-	ids := make([]uint64, nodes)
-	for i := range ids {
-		ids[i] = uint64(i + 1)
-	}
+	// Roughly half the seeds also churn membership: servers are added as
+	// learners, promoted, and removed while the rest of the chaos goes on.
+	churn := rng.Intn(2) == 0
 
 	crashed := make(map[uint64]bool)
 	proposals := 0
@@ -76,7 +77,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		// leader to take it.
 		switch {
 		case rng.Intn(40) == 0:
-			injectFault(c, rng, ids, crashed)
+			injectFault(c, rng, c.IDs(), crashed, churn, nodes+3)
 		case rng.Intn(12) == 0:
 			if _, ok := c.Leader(); ok {
 				client := uint64(proposals%4 + 1)
@@ -111,10 +112,17 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 	if err := c.CheckKVConsistency(); err != nil {
 		t.Fatalf("seed %d: %v", seed, err)
 	}
+	if l, ok := c.Leader(); ok {
+		t.Logf("seed %d: churn=%v nodes=%d conf=%+v term=%d commit=%d", seed, churn, len(c.IDs()), c.Conf(l), c.Status(l).Term, c.Status(l).Commit)
+	}
 }
 
-func injectFault(c *harness.Cluster, rng *rand.Rand, ids []uint64, crashed map[uint64]bool) {
-	switch rng.Intn(4) {
+func injectFault(c *harness.Cluster, rng *rand.Rand, ids []uint64, crashed map[uint64]bool, churn bool, maxNodes int) {
+	kinds := 4
+	if churn {
+		kinds = 7
+	}
+	switch rng.Intn(kinds) {
 	case 0: // split the cluster
 		var a, b []uint64
 		for _, id := range ids {
@@ -154,5 +162,36 @@ func injectFault(c *harness.Cluster, rng *rand.Rand, ids []uint64, crashed map[u
 				break
 			}
 		}
+
+	case 4: // a brand-new server appears and asks to join
+		if len(ids) < maxNodes {
+			id := c.AddNode()
+			_ = c.ProposeConf(raft.ConfAddLearner, id) // may be refused; the server then just sits there
+		}
+
+	case 5: // promote some learner (the core refuses unless it has caught up)
+		for _, id := range ids {
+			if conf := c.Conf(id); containsID(conf.Learners, id) {
+				_ = c.ProposeConf(raft.ConfPromote, id)
+				break
+			}
+		}
+		if l, ok := c.Leader(); ok {
+			for _, lr := range c.Conf(l).Learners {
+				_ = c.ProposeConf(raft.ConfPromote, lr)
+			}
+		}
+
+	case 6: // remove some member, leader included
+		_ = c.ProposeConf(raft.ConfRemove, ids[rng.Intn(len(ids))])
 	}
+}
+
+func containsID(ids []uint64, id uint64) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
 }

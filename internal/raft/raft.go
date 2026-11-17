@@ -12,8 +12,22 @@ type Config struct {
 	// ID of this node. Must be non-zero — zero means None.
 	ID uint64
 
-	// Peers is every voting member of the cluster, including ID itself.
+	// Peers is every voting member of the founding cluster, including ID itself.
+	// After the first configuration entry is in the log, the log is the source
+	// of truth and Peers only matters until then.
 	Peers []uint64
+
+	// Join starts the node with an EMPTY configuration, for a server being added
+	// to a running cluster. It neither votes nor campaigns until the leader's log
+	// tells it what the configuration is.
+	Join bool
+
+	// CheckQuorum makes a leader step down if it has not heard from a quorum
+	// within an election timeout, and makes it ignore vote requests while it has
+	// (§6, "disruptive servers"). Without it a partitioned leader believes
+	// itself leader indefinitely — which is exactly the situation ReadIndex
+	// exists to be safe in.
+	CheckQuorum bool
 
 	// ElectionTimeout is the minimum number of ticks a follower waits without
 	// hearing from a leader before starting an election. The actual timeout is
@@ -39,9 +53,9 @@ func (c Config) validate() error {
 	switch {
 	case c.ID == None:
 		return fmt.Errorf("raft: node ID must be non-zero")
-	case len(c.Peers) == 0:
+	case !c.Join && len(c.Peers) == 0:
 		return fmt.Errorf("raft: Peers must be non-empty")
-	case !slices.Contains(c.Peers, c.ID):
+	case !c.Join && !slices.Contains(c.Peers, c.ID):
 		return fmt.Errorf("raft: Peers must contain the node's own ID %d", c.ID)
 	case c.ElectionTimeout <= 0:
 		return fmt.Errorf("raft: ElectionTimeout must be positive")
@@ -58,8 +72,19 @@ func (c Config) validate() error {
 
 // Node is one Raft server: a pure state machine driven by Tick and Step.
 type Node struct {
-	id    uint64
-	peers []uint64 // sorted; see invariant I3 below
+	id uint64
+
+	// conf is the configuration in force: the last conf-change entry in the log,
+	// adopted on append (config.go). baseConf is the configuration before any
+	// entry still in the log — the founding Peers, or a snapshot's Conf.
+	// Both are kept sorted; see invariant I3 below.
+	conf     ConfState
+	baseConf ConfState
+	// pendingConf is the index of an uncommitted conf-change entry, 0 if none.
+	pendingConf uint64
+
+	checkQuorum  bool
+	recentActive map[uint64]bool
 
 	// Persistent state (Figure 2). currentTerm and votedFor reach disk via
 	// Ready.HardState before any message that depends on them is sent.
@@ -140,12 +165,18 @@ func New(c Config) (*Node, error) {
 	// order, so no behaviour can depend on hash order. This is the easiest
 	// invariant in the project to violate by accident and it silently destroys
 	// determinism when you do.
-	peers := slices.Clone(c.Peers)
-	slices.Sort(peers)
+	base := ConfState{}
+	if !c.Join {
+		base = normalized(ConfState{Voters: c.Peers})
+	}
+	peers := base.Voters
 
 	n := &Node{
 		id:               c.ID,
-		peers:            peers,
+		conf:             base,
+		baseConf:         base,
+		checkQuorum:      c.CheckQuorum,
+		recentActive:     make(map[uint64]bool),
 		log:              newLog(),
 		role:             RoleFollower,
 		votedFor:         None,
@@ -193,12 +224,15 @@ func Restart(c Config, hs HardState, snap *Snapshot, entries []Entry) (*Node, er
 		cp := *snap
 		n.snapshot = &cp
 		n.log.restore(snap.Index, snap.Term)
+		n.baseConf = normalized(snap.Conf)
 	}
 	if err := n.log.append(entries...); err != nil {
 		return nil, err
 	}
 	n.log.stabled = n.log.lastIndex()
 	n.log.commitTo(hs.Commit)
+	// The configuration is whatever the log says it is (§8): replay it.
+	n.recomputeConf()
 	return n, nil
 }
 
@@ -207,7 +241,7 @@ func (n *Node) ID() uint64 { return n.id }
 
 // quorum is a strict majority: ⌊n/2⌋ + 1. Not "more than half the responses",
 // not "all but one" — a strict majority of the configured cluster.
-func (n *Node) quorum() int { return len(n.peers)/2 + 1 }
+func (n *Node) quorum() int { return len(n.conf.Voters)/2 + 1 }
 
 // resetElectionTimer picks a fresh randomized timeout from this node's own
 // seeded source (invariant I2).
@@ -229,6 +263,25 @@ func (n *Node) Tick() {
 			n.heartbeatElapsed = 0
 			n.broadcastAppend()
 		}
+		n.electionElapsed++
+		if n.electionElapsed >= n.electionTimeout {
+			n.electionElapsed = 0
+			if n.checkQuorum && !n.quorumActive() {
+				// We have not heard from a majority for a whole election
+				// timeout: we may well have been deposed already. Stop acting
+				// as leader rather than serve from a stale view.
+				n.becomeFollower(n.currentTerm, None)
+				return
+			}
+			n.recentActive = make(map[uint64]bool)
+		}
+		return
+	}
+
+	// A server that is not a voter — a learner, a removed server, or a joiner
+	// that has not yet learned the configuration — never campaigns.
+	if !n.isVoter(n.id) {
+		n.electionElapsed = 0
 		return
 	}
 
@@ -238,8 +291,41 @@ func (n *Node) Tick() {
 	}
 }
 
+// quorumActive reports whether a majority of voters (counting ourselves) were
+// heard from since the last check.
+func (n *Node) quorumActive() bool {
+	active := 0
+	for _, p := range n.conf.Voters { // sorted: invariant I3
+		if p == n.id || n.recentActive[p] {
+			active++
+		}
+	}
+	return active >= n.quorum()
+}
+
+// inLease reports whether this node has recently heard from a live leader (or is
+// one). §6: while it has, it must neither update its term nor grant a vote on
+// a RequestVote — otherwise a removed or partitioned server, whose term keeps
+// climbing, can depose a healthy leader at will.
+func (n *Node) inLease() bool {
+	switch n.role {
+	case RoleLeader:
+		return n.checkQuorum
+	case RoleFollower:
+		return n.lead != None && n.electionElapsed < n.electionTimeout
+	}
+	return false
+}
+
 // Step feeds one inbound message into the state machine.
 func (n *Node) Step(m Message) error {
+	// §6, disruptive servers: ignore vote requests from within a live leader's
+	// lease BEFORE touching the term. Reordering this after the term rule would
+	// let the very request we are ignoring bump our term.
+	if m.Type == MsgVote && n.inLease() {
+		return nil
+	}
+
 	// The rule that applies to every role, checked FIRST, before any
 	// type-specific handling (RAFT_DESIGN.md §2). Getting this ordering wrong is
 	// a rich source of bugs: a stale leader must step down on seeing a higher
@@ -314,6 +400,9 @@ func (n *Node) appendAndBroadcast(e Entry) error {
 	// with no special case for the leader.
 	n.matchIndex[n.id] = n.log.lastIndex()
 	n.nextIndex[n.id] = n.log.lastIndex() + 1
+	if e.Type == EntryConfChange {
+		n.afterAppendConf(e)
+	}
 	n.broadcastAppend()
 	return nil
 }
@@ -354,13 +443,13 @@ func (n *Node) becomeCandidate() {
 
 	n.votes = map[uint64]bool{n.id: true}
 
-	// A single-node cluster is its own majority and wins immediately.
-	if n.quorum() == 1 {
+	// A single-voter cluster is its own majority and wins immediately.
+	if len(n.conf.Voters) == 1 {
 		n.becomeLeader()
 		return
 	}
 
-	for _, peer := range n.peers { // sorted: invariant I3
+	for _, peer := range n.conf.Voters { // sorted: invariant I3
 		if peer == n.id {
 			continue
 		}
@@ -390,9 +479,19 @@ func (n *Node) becomeLeader() {
 	// Leader state is rebuilt from scratch every election (Figure 2).
 	// nextIndex starts optimistic and is corrected downward by rejections;
 	// matchIndex starts at zero because the new leader knows nothing yet.
-	for _, peer := range n.peers {
+	n.nextIndex = make(map[uint64]uint64)
+	n.matchIndex = make(map[uint64]uint64)
+	for _, peer := range n.members() {
 		n.nextIndex[peer] = n.log.lastIndex() + 1
 		n.matchIndex[peer] = 0
+	}
+	n.recentActive = make(map[uint64]bool)
+	n.electionElapsed = 0
+	// An inherited conf entry may still be uncommitted; it blocks a new change
+	// until it commits (§8: one change in flight).
+	n.pendingConf = n.lastConfIndex()
+	if n.pendingConf <= n.log.committed {
+		n.pendingConf = 0
 	}
 	n.snapSent = make(map[uint64]uint64)
 	n.ackRound = make(map[uint64]uint64)
@@ -502,6 +601,8 @@ type Status struct {
 	// latest snapshot covers (0 if none). FirstIndex == SnapIndex+1 always.
 	FirstIndex uint64
 	SnapIndex  uint64
+
+	Conf ConfState
 }
 
 func (n *Node) Status() Status {
@@ -517,6 +618,8 @@ func (n *Node) Status() Status {
 
 		FirstIndex: n.log.firstIndex(),
 		SnapIndex:  n.log.offset(),
+
+		Conf: n.Conf(),
 	}
 }
 

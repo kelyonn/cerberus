@@ -7,12 +7,6 @@ import (
 
 // Snapshots and InstallSnapshot: §7.
 
-// confState is the configuration a snapshot taken now would record. Membership
-// changes (step 9) replace this with the configuration as of the snapshot index.
-func (n *Node) confState() ConfState {
-	return ConfState{Voters: slices.Clone(n.peers)}
-}
-
 // Compact records that the state machine has been serialised as data at log
 // index `index`, and discards the log up to and including it.
 //
@@ -28,10 +22,14 @@ func (n *Node) Compact(index uint64, data []byte) (Snapshot, error) {
 	if !ok {
 		return Snapshot{}, fmt.Errorf("raft: cannot snapshot at %d: not in log (last %d)", index, n.log.lastIndex())
 	}
+	// The snapshot records the configuration AS OF index, not the current one:
+	// a conf entry after index is still in the log and will be replayed.
+	conf := normalized(n.confAt(index))
 	if err := n.log.compactTo(index); err != nil {
 		return Snapshot{}, err
 	}
-	snap := Snapshot{Index: index, Term: term, Conf: n.confState(), Data: slices.Clone(data)}
+	n.baseConf = conf
+	snap := Snapshot{Index: index, Term: term, Conf: conf, Data: slices.Clone(data)}
 	n.snapshot = &snap
 	return snap, nil
 }
@@ -94,6 +92,8 @@ func (n *Node) handleSnapshot(m Message) error {
 	n.log.restore(s.Index, s.Term)
 	n.snapshot = s
 	n.pendingSnap = s
+	n.baseConf = normalized(s.Conf)
+	n.recomputeConf()
 	n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.currentTerm, Success: true, MatchIndex: s.Index})
 	return nil
 }
@@ -104,6 +104,7 @@ func (n *Node) handleSnapshotResp(m Message) {
 		return
 	}
 	delete(n.snapSent, m.From)
+	n.recentActive[m.From] = true
 	if !m.Success {
 		return // the next heartbeat retries
 	}

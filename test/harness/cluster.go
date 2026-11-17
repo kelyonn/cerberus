@@ -34,6 +34,11 @@ type ClusterConfig struct {
 	// exercised by the randomized suite rather than only by hand-written tests.
 	SnapshotThreshold int
 
+	// CheckQuorum turns on leader quorum checking and leader-side vote-request
+	// suppression (raft.Config.CheckQuorum). Off by default so tests can hold a
+	// partitioned leader in its stale belief long enough to examine it.
+	CheckQuorum bool
+
 	// OnDeliver, if set, is called for every message that actually arrives —
 	// after drops and partitions have had their say. This is the observability
 	// hook from ARCHITECTURE.md §9: it is how you watch an election happen
@@ -69,9 +74,12 @@ type Cluster struct {
 	t   TB
 	cfg ClusterConfig
 
-	ids   []uint64 // sorted; invariant I3
-	nodes map[uint64]*raft.Node
-	rngs  map[uint64]*rand.Rand
+	ids      []uint64 // sorted; invariant I3. Grows as nodes are added.
+	founding []uint64 // the initial voters, passed to every founding node
+	joined   map[uint64]bool
+	master   *rand.Rand
+	nodes    map[uint64]*raft.Node
+	rngs     map[uint64]*rand.Rand
 
 	net     *Network
 	checker *Checker
@@ -117,6 +125,8 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		applied: make(map[uint64][]raft.Entry),
 		crashed: make(map[uint64]bool),
 		checker: NewChecker(),
+		joined:  make(map[uint64]bool),
+		master:  master,
 		net:     NewNetwork(cfg.Network, rand.New(rand.NewSource(master.Int63()))),
 	}
 
@@ -124,6 +134,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		c.ids = append(c.ids, uint64(i))
 	}
 	slices.Sort(c.ids)
+	c.founding = slices.Clone(c.ids)
 
 	for _, id := range c.ids {
 		c.rngs[id] = rand.New(rand.NewSource(master.Int63()))
@@ -141,7 +152,9 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 func (c *Cluster) nodeConfig(id uint64) raft.Config {
 	return raft.Config{
 		ID:               id,
-		Peers:            slices.Clone(c.ids),
+		Peers:            slices.Clone(c.founding),
+		Join:             c.joined[id],
+		CheckQuorum:      c.cfg.CheckQuorum,
 		ElectionTimeout:  c.cfg.ElectionTimeout,
 		HeartbeatTimeout: c.cfg.HeartbeatTimeout,
 		Rand:             c.rngs[id],
@@ -505,4 +518,46 @@ func (c *Cluster) CheckKVConsistency() error {
 		byApplied[idx] = id
 	}
 	return nil
+}
+
+// AddNode creates a brand-new server that knows nothing and is not yet part of
+// any configuration. It becomes a member only when the leader's log says so
+// (ProposeConf). Returns the new node's ID.
+func (c *Cluster) AddNode() uint64 {
+	c.t.Helper()
+	id := c.ids[len(c.ids)-1] + 1
+	c.joined[id] = true
+	c.rngs[id] = rand.New(rand.NewSource(c.master.Int63()))
+	c.stores[id] = storage.NewMem()
+	c.kv[id] = store.New()
+	n, err := raft.New(c.nodeConfig(id))
+	if err != nil {
+		c.t.Fatalf("harness: creating joining node %d: %v", id, err)
+	}
+	c.nodes[id] = n
+	c.ids = append(c.ids, id)
+	return id
+}
+
+// ProposeConf submits a membership change to the current leader.
+func (c *Cluster) ProposeConf(op raft.ConfOp, id uint64) error {
+	c.t.Helper()
+	leader, ok := c.Leader()
+	if !ok {
+		return fmt.Errorf("harness: no leader to propose %s %d to", op, id)
+	}
+	return c.nodes[leader].ProposeConfChange(op, id)
+}
+
+// Conf returns the configuration a node currently operates under.
+func (c *Cluster) Conf(id uint64) raft.ConfState { return c.nodes[id].Conf() }
+
+// Match is how far the leader knows a member's log matches its own.
+func (c *Cluster) Match(id uint64) uint64 {
+	leader, ok := c.Leader()
+	if !ok {
+		return 0
+	}
+	m, _ := c.nodes[leader].PeerMatch(id)
+	return m
 }

@@ -9,7 +9,7 @@ import "slices"
 // receiver runs the full consistency check on it — which is how a heartbeat
 // carries commitIndex forward and how a lagging follower gets discovered.
 func (n *Node) broadcastAppend() {
-	for _, peer := range n.peers { // sorted: invariant I3
+	for _, peer := range n.members() { // sorted: invariant I3
 		if peer == n.id {
 			continue
 		}
@@ -98,7 +98,7 @@ func (n *Node) handleAppend(m Message) error {
 		term, ok := n.log.termAt(e.Index)
 		if !ok {
 			// Past the end of our log: everything from here is genuinely new.
-			return n.appendAndReply(m, m.Entries[i:])
+			return n.appendAndReply(m, m.Entries[i:], false)
 		}
 		if term != e.Term {
 			// A real conflict: same index, different term. Delete this entry and
@@ -106,21 +106,32 @@ func (n *Node) handleAppend(m Message) error {
 			if err := n.log.truncateFrom(e.Index); err != nil {
 				return err
 			}
-			return n.appendAndReply(m, m.Entries[i:])
+			return n.appendAndReply(m, m.Entries[i:], true)
 		}
 		// Same index, same term. By Log Matching this IS the leader's entry;
 		// leave it alone. This is the case blind truncation gets wrong.
 	}
 
-	return n.appendAndReply(m, nil)
+	return n.appendAndReply(m, nil, false)
 }
 
 // appendAndReply completes steps 4 and 5 and answers the leader.
-func (n *Node) appendAndReply(m Message, toAppend []Entry) error {
+func (n *Node) appendAndReply(m Message, toAppend []Entry, truncated bool) error {
 	if len(toAppend) > 0 {
 		if err := n.log.append(toAppend...); err != nil {
 			return err
 		}
+	}
+
+	// §8: a configuration takes effect the moment its entry is APPENDED. If the
+	// suffix we just replaced held a conf entry, the old configuration must be
+	// abandoned too — recomputing from the log handles both.
+	confChanged := truncated
+	for _, e := range toAppend {
+		confChanged = confChanged || e.Type == EntryConfChange
+	}
+	if confChanged {
+		n.recomputeConf()
 	}
 
 	// Step 5: advance commitIndex.
@@ -158,6 +169,7 @@ func (n *Node) handleAppendResp(m Message) {
 
 	// Even a rejection proves the follower accepted our term, which is all a
 	// ReadIndex round needs (§6.4).
+	n.recentActive[m.From] = true
 	n.ackReadRound(m.From, m.Round)
 
 	if !m.Success {
@@ -215,8 +227,12 @@ func (n *Node) handleAppendResp(m Message) {
 // The consequence is that a fresh leader can commit nothing until it appends an
 // entry of its own — which is exactly why becomeLeader appends a no-op.
 func (n *Node) maybeCommit() bool {
-	matches := make([]uint64, 0, len(n.peers))
-	for _, peer := range n.peers { // sorted: invariant I3
+	// Only voters count toward a quorum; learners replicate but never decide.
+	if len(n.conf.Voters) == 0 {
+		return false
+	}
+	matches := make([]uint64, 0, len(n.conf.Voters))
+	for _, peer := range n.conf.Voters { // sorted: invariant I3
 		matches = append(matches, n.matchIndex[peer])
 	}
 	slices.Sort(matches)
@@ -238,5 +254,6 @@ func (n *Node) maybeCommit() bool {
 	}
 
 	n.log.commitTo(n0)
+	n.maybeStepDownIfRemoved()
 	return true
 }

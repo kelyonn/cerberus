@@ -11,7 +11,10 @@ func (n *Node) handleVote(m Message) {
 	// request from the same candidate is fine and must be granted again —
 	// the original reply may simply have been dropped, and refusing it would
 	// stall an election that should succeed.
-	canVote := n.votedFor == None || n.votedFor == m.From
+	//
+	// A server that is not a voter in its own configuration (a learner, a
+	// removed server, or a joiner that knows nothing yet) grants nothing.
+	canVote := n.isVoter(n.id) && (n.votedFor == None || n.votedFor == m.From)
 
 	// Part two: the election restriction, §5.4.1. This is the check that
 	// guarantees Leader Completeness. A candidate whose log is missing a
@@ -62,7 +65,7 @@ func (n *Node) handleVoteResp(m Message) {
 	}
 
 	granted, denied := 0, 0
-	for _, peer := range n.peers { // sorted: invariant I3
+	for _, peer := range n.conf.Voters { // sorted: invariant I3
 		v, voted := n.votes[peer]
 		switch {
 		case !voted:
