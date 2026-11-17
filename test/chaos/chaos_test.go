@@ -17,7 +17,6 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/kelyonn/cerberus/internal/raft"
 	"github.com/kelyonn/cerberus/internal/store"
 	"github.com/kelyonn/cerberus/test/harness"
 )
@@ -68,7 +67,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 	// learners, promoted, and removed while the rest of the chaos goes on.
 	churn := rng.Intn(2) == 0
 
-	crashed := make(map[uint64]bool)
+	faults := harness.NewFaults(churn, nodes+3)
 	proposals := 0
 	seqs := make(map[uint64]uint64)
 
@@ -77,7 +76,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		// leader to take it.
 		switch {
 		case rng.Intn(40) == 0:
-			injectFault(c, rng, c.IDs(), crashed, churn, nodes+3)
+			faults.Inject(c, rng)
 		case rng.Intn(12) == 0:
 			if _, ok := c.Leader(); ok {
 				client := uint64(proposals%4 + 1)
@@ -101,13 +100,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 	// Heal everything and let the cluster settle. Safety was asserted at every
 	// step above; this final stretch gives any lingering divergence a chance to
 	// surface as an S3 or S5 violation rather than staying hidden.
-	c.Heal()
-	for id := range crashed {
-		if crashed[id] {
-			c.Restart(id)
-			crashed[id] = false
-		}
-	}
+	faults.Settle(c)
 	c.Run(600)
 	if err := c.CheckKVConsistency(); err != nil {
 		t.Fatalf("seed %d: %v", seed, err)
@@ -115,83 +108,4 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 	if l, ok := c.Leader(); ok {
 		t.Logf("seed %d: churn=%v nodes=%d conf=%+v term=%d commit=%d", seed, churn, len(c.IDs()), c.Conf(l), c.Status(l).Term, c.Status(l).Commit)
 	}
-}
-
-func injectFault(c *harness.Cluster, rng *rand.Rand, ids []uint64, crashed map[uint64]bool, churn bool, maxNodes int) {
-	kinds := 4
-	if churn {
-		kinds = 7
-	}
-	switch rng.Intn(kinds) {
-	case 0: // split the cluster
-		var a, b []uint64
-		for _, id := range ids {
-			if rng.Intn(2) == 0 {
-				a = append(a, id)
-			} else {
-				b = append(b, id)
-			}
-		}
-		if len(a) > 0 && len(b) > 0 {
-			c.Partition(a, b)
-		}
-
-	case 1: // heal
-		c.Heal()
-
-	case 2: // kill a node, but never so many that safety becomes vacuous
-		live := 0
-		for _, id := range ids {
-			if !crashed[id] {
-				live++
-			}
-		}
-		if live > len(ids)/2+1 {
-			victim := ids[rng.Intn(len(ids))]
-			if !crashed[victim] {
-				c.Crash(victim)
-				crashed[victim] = true
-			}
-		}
-
-	case 3: // bring one back
-		for _, id := range ids {
-			if crashed[id] {
-				c.Restart(id)
-				crashed[id] = false
-				break
-			}
-		}
-
-	case 4: // a brand-new server appears and asks to join
-		if len(ids) < maxNodes {
-			id := c.AddNode()
-			_ = c.ProposeConf(raft.ConfAddLearner, id) // may be refused; the server then just sits there
-		}
-
-	case 5: // promote some learner (the core refuses unless it has caught up)
-		for _, id := range ids {
-			if conf := c.Conf(id); containsID(conf.Learners, id) {
-				_ = c.ProposeConf(raft.ConfPromote, id)
-				break
-			}
-		}
-		if l, ok := c.Leader(); ok {
-			for _, lr := range c.Conf(l).Learners {
-				_ = c.ProposeConf(raft.ConfPromote, lr)
-			}
-		}
-
-	case 6: // remove some member, leader included
-		_ = c.ProposeConf(raft.ConfRemove, ids[rng.Intn(len(ids))])
-	}
-}
-
-func containsID(ids []uint64, id uint64) bool {
-	for _, x := range ids {
-		if x == id {
-			return true
-		}
-	}
-	return false
 }

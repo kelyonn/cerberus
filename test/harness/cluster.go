@@ -98,6 +98,7 @@ type Cluster struct {
 	kv map[uint64]*store.Store
 
 	// In-flight linearizable reads (reads.go).
+	writes    map[writeKey]*writeOp
 	reads     map[uint64]*readOp
 	readOrder []uint64
 	nextRead  uint64
@@ -122,6 +123,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		stores:  make(map[uint64]*storage.Mem),
 		kv:      make(map[uint64]*store.Store),
 		reads:   make(map[uint64]*readOp),
+		writes:  make(map[writeKey]*writeOp),
 		applied: make(map[uint64][]raft.Entry),
 		crashed: make(map[uint64]bool),
 		checker: NewChecker(),
@@ -254,7 +256,8 @@ func (c *Cluster) drive(id uint64) {
 			c.t.Fatalf("harness: tick %d, seed %d: %v", c.now, c.cfg.Seed, err)
 		}
 		c.applied[id] = append(c.applied[id], e)
-		c.kv[id].Apply(e)
+		res := c.kv[id].Apply(e)
+		c.completeWrite(id, e, res)
 	}
 
 	// 5.
@@ -325,6 +328,7 @@ func (c *Cluster) Crash(id uint64) {
 	c.t.Helper()
 	c.crashed[id] = true
 	c.failReadsOn(id, ErrReadNodeDown)
+	c.failWritesOn(id, ErrWriteNodeDown)
 }
 
 // Restart brings a crashed node back, rebuilding it from persisted state only.
