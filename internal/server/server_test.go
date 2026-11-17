@@ -129,14 +129,14 @@ func TestPutGetDeleteCASOverRealNetwork(t *testing.T) {
 	if v, found, err := c.Get(cx, "greeting"); err != nil || !found || string(v) != "hello" {
 		t.Fatalf("get = %q found=%v err=%v", v, found, err)
 	}
-	if ok, cur, err := c.CAS(cx, "greeting", []byte("nope"), []byte("x")); err != nil || ok || string(cur) != "hello" {
-		t.Fatalf("failing CAS = ok:%v cur:%q err:%v", ok, cur, err)
+	if r, err := c.CAS(cx, "greeting", []byte("nope"), []byte("x")); err != nil || r.Swapped || !r.Found || string(r.Current) != "hello" {
+		t.Fatalf("failing CAS = %+v err:%v", r, err)
 	}
-	if ok, _, err := c.CAS(cx, "greeting", []byte("hello"), []byte("world")); err != nil || !ok {
-		t.Fatalf("CAS: ok=%v err=%v", ok, err)
+	if r, err := c.CAS(cx, "greeting", []byte("hello"), []byte("world")); err != nil || !r.Swapped {
+		t.Fatalf("CAS: %+v err=%v", r, err)
 	}
-	if ok, _, err := c.CASAbsent(cx, "fresh", []byte("1")); err != nil || !ok {
-		t.Fatalf("CASAbsent: ok=%v err=%v", ok, err)
+	if r, err := c.CASAbsent(cx, "fresh", []byte("1")); err != nil || !r.Swapped {
+		t.Fatalf("CASAbsent: %+v err=%v", r, err)
 	}
 	if existed, err := c.Delete(cx, "greeting"); err != nil || !existed {
 		t.Fatalf("delete: existed=%v err=%v", existed, err)

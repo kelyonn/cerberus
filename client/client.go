@@ -174,23 +174,32 @@ func (c *Client) Delete(ctx context.Context, key string) (existed bool, err erro
 	return r.Found, nil
 }
 
-// CAS atomically sets key to value if its current value equals expected. On
-// failure it returns the current value.
-func (c *Client) CAS(ctx context.Context, key string, expected, value []byte) (swapped bool, current []byte, err error) {
+// CASResult is the outcome of a compare-and-swap.
+type CASResult struct {
+	// Swapped: the value was replaced.
+	Swapped bool
+	// Found: the key existed when the CAS was evaluated.
+	Found bool
+	// Current: on failure, the value the key actually held.
+	Current []byte
+}
+
+// CAS atomically sets key to value if its current value equals expected.
+func (c *Client) CAS(ctx context.Context, key string, expected, value []byte) (CASResult, error) {
 	r, err := c.write(ctx, api.WriteReq{Kind: "cas", Key: key, Expected: expected, Value: value})
 	if err != nil {
-		return false, nil, err
+		return CASResult{}, err
 	}
-	return r.OK, r.Value, nil
+	return CASResult{Swapped: r.OK, Found: r.Found, Current: r.Value}, nil
 }
 
 // CASAbsent sets key to value only if it does not exist.
-func (c *Client) CASAbsent(ctx context.Context, key string, value []byte) (swapped bool, current []byte, err error) {
+func (c *Client) CASAbsent(ctx context.Context, key string, value []byte) (CASResult, error) {
 	r, err := c.write(ctx, api.WriteReq{Kind: "cas", Key: key, ExpectNone: true, Value: value})
 	if err != nil {
-		return false, nil, err
+		return CASResult{}, err
 	}
-	return r.OK, r.Value, nil
+	return CASResult{Swapped: r.OK, Found: r.Found, Current: r.Value}, nil
 }
 
 // Get is a linearizable read (ReadIndex through the leader).
