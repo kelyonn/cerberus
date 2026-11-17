@@ -8,6 +8,7 @@ import (
 
 	"github.com/kelyonn/cerberus/internal/raft"
 	"github.com/kelyonn/cerberus/internal/storage"
+	"github.com/kelyonn/cerberus/internal/store"
 )
 
 // TB is the slice of testing.TB the harness needs. Taking an interface rather
@@ -79,6 +80,9 @@ type Cluster struct {
 	// question.
 	applied map[uint64][]raft.Entry
 
+	// The real KV state machine, one per node, fed by CommittedEntries.
+	kv map[uint64]*store.Store
+
 	crashed map[uint64]bool
 }
 
@@ -97,6 +101,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		nodes:   make(map[uint64]*raft.Node),
 		rngs:    make(map[uint64]*rand.Rand),
 		stores:  make(map[uint64]*storage.Mem),
+		kv:      make(map[uint64]*store.Store),
 		applied: make(map[uint64][]raft.Entry),
 		crashed: make(map[uint64]bool),
 		checker: NewChecker(),
@@ -111,6 +116,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 	for _, id := range c.ids {
 		c.rngs[id] = rand.New(rand.NewSource(master.Int63()))
 		c.stores[id] = storage.NewMem()
+		c.kv[id] = store.New()
 		n, err := raft.New(c.nodeConfig(id))
 		if err != nil {
 			t.Fatalf("harness: creating node %d: %v", id, err)
@@ -205,6 +211,7 @@ func (c *Cluster) drive(id uint64) {
 			c.t.Fatalf("harness: tick %d, seed %d: %v", c.now, c.cfg.Seed, err)
 		}
 		c.applied[id] = append(c.applied[id], e)
+		c.kv[id].Apply(e)
 	}
 
 	// 5.
@@ -219,12 +226,19 @@ func (c *Cluster) assertDurable(id uint64, m raft.Message) {
 	st := c.stores[id]
 	switch {
 	case m.Type == raft.MsgVoteResp && m.Success:
-		if hs := st.HardState(); hs.Term != m.Term || hs.Vote != m.To {
+		// A Ready can batch several steps, so durable state may already have
+		// moved on to a later term; what must never happen is durable state
+		// that does NOT yet reflect the promise.
+		hs := st.HardState()
+		if hs.Term < m.Term || (hs.Term == m.Term && hs.Vote != m.To) {
 			c.t.Fatalf("harness: tick %d, seed %d: I5 violated: node %d granted vote to %d in term %d but durable state is %+v",
 				c.now, c.cfg.Seed, id, m.To, m.Term, hs)
 		}
 	case m.Type == raft.MsgAppResp && m.Success:
-		if st.LastIndex() < m.MatchIndex {
+		// Within a term a follower's log only grows (the leader is append-only),
+		// so the ack must be covered. A later term may have legitimately
+		// rewritten the suffix since.
+		if hs := st.HardState(); hs.Term == m.Term && st.LastIndex() < m.MatchIndex {
 			c.t.Fatalf("harness: tick %d, seed %d: I5 violated: node %d acked index %d but durably holds only %d",
 				c.now, c.cfg.Seed, id, m.MatchIndex, st.LastIndex())
 		}
@@ -253,6 +267,7 @@ func (c *Cluster) Restart(id uint64) {
 	}
 	c.nodes[id] = n
 	c.applied[id] = nil // the state machine is rebuilt by replaying the log
+	c.kv[id] = store.New()
 	c.crashed[id] = false
 }
 
@@ -390,4 +405,25 @@ func (c *Cluster) dump() string {
 			id, state, st.Term, st.Vote, st.Lead, st.Commit, st.Applied, st.LastIndex)
 	}
 	return s
+}
+
+// KV returns a node's state machine.
+func (c *Cluster) KV(id uint64) *store.Store { return c.kv[id] }
+
+// CheckKVConsistency asserts invariant I4 from the outside: two nodes that have
+// applied the same prefix must hold byte-identical state. A nondeterministic
+// Apply shows up here, looking exactly like a consensus bug.
+func (c *Cluster) CheckKVConsistency() error {
+	byApplied := make(map[uint64]uint64) // applied index -> node
+	for _, id := range c.liveIDs() {
+		idx := c.nodes[id].Status().Applied
+		if other, ok := byApplied[idx]; ok {
+			if string(c.kv[id].Hash()) != string(c.kv[other].Hash()) {
+				return fmt.Errorf("I4 violated: nodes %d and %d both applied through index %d but their KV state differs", other, id, idx)
+			}
+			continue
+		}
+		byApplied[idx] = id
+	}
+	return nil
 }

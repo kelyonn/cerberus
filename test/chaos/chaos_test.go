@@ -92,6 +92,9 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		}
 	}
 	c.Run(600)
+	if err := c.CheckKVConsistency(); err != nil {
+		t.Fatalf("seed %d: %v", seed, err)
+	}
 }
 
 func injectFault(c *harness.Cluster, rng *rand.Rand, ids []uint64, crashed map[uint64]bool) {
