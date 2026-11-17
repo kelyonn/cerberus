@@ -224,3 +224,55 @@ func (l *raftLog) restore(index, term uint64) {
 	l.entries = []Entry{{Index: index, Term: term}}
 	l.committed, l.applied, l.stabled = index, index, index
 }
+
+// sliceLimited is slice, but stops once the encoded size of the entries would
+// exceed maxBytes — always returning at least one entry, so progress is
+// guaranteed whatever the limit. maxBytes <= 0 means unlimited.
+func (l *raftLog) sliceLimited(lo, hi uint64, maxBytes int) []Entry {
+	out := l.slice(lo, hi)
+	if maxBytes <= 0 || len(out) <= 1 {
+		return out
+	}
+	size := 0
+	for i, e := range out {
+		size += entryOverhead + len(e.Data)
+		if size > maxBytes && i > 0 {
+			return out[:i]
+		}
+	}
+	return out
+}
+
+// entryOverhead approximates an entry's fixed wire cost, so that many tiny
+// entries are still bounded.
+const entryOverhead = 30
+
+// firstIndexOfTerm is the lowest index at or below i whose entry has the same
+// term as the entry at i. Fast backup uses it to tell the leader where a whole
+// conflicting term begins.
+func (l *raftLog) firstIndexOfTerm(i uint64) uint64 {
+	t, ok := l.termAt(i)
+	if !ok {
+		return i
+	}
+	for i > l.firstIndex() {
+		if pt, ok := l.termAt(i - 1); !ok || pt != t {
+			break
+		}
+		i--
+	}
+	return i
+}
+
+// lastIndexOfTerm is the highest index holding an entry of term t, or 0.
+func (l *raftLog) lastIndexOfTerm(t uint64) uint64 {
+	for i := l.lastIndex(); i >= l.firstIndex() && i > 0; i-- {
+		if et, ok := l.termAt(i); ok && et == t {
+			return i
+		}
+		if et, ok := l.termAt(i); ok && et < t {
+			break // terms never decrease along a log
+		}
+	}
+	return 0
+}

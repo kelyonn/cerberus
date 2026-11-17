@@ -34,6 +34,11 @@ type ClusterConfig struct {
 	// exercised by the randomized suite rather than only by hand-written tests.
 	SnapshotThreshold int
 
+	// MaxAppendBytes caps entries per AppendEntries (raft.Config.MaxAppendBytes).
+	// Tiny values make batches small and pipelines long, which is where the
+	// subtle bugs live.
+	MaxAppendBytes int
+
 	// CheckQuorum turns on leader quorum checking and leader-side vote-request
 	// suppression (raft.Config.CheckQuorum). Off by default so tests can hold a
 	// partitioned leader in its stale belief long enough to examine it.
@@ -157,6 +162,7 @@ func (c *Cluster) nodeConfig(id uint64) raft.Config {
 		Peers:            slices.Clone(c.founding),
 		Join:             c.joined[id],
 		CheckQuorum:      c.cfg.CheckQuorum,
+		MaxAppendBytes:   c.cfg.MaxAppendBytes,
 		ElectionTimeout:  c.cfg.ElectionTimeout,
 		HeartbeatTimeout: c.cfg.HeartbeatTimeout,
 		Rand:             c.rngs[id],

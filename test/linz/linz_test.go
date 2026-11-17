@@ -56,6 +56,7 @@ func runSeed(t *testing.T, seed int64) {
 		},
 		SnapshotThreshold: []int{0, 8, 25}[rng.Intn(3)],
 		CheckQuorum:       rng.Intn(2) == 0,
+		MaxAppendBytes:    []int{0, 0, 80, 200}[rng.Intn(4)],
 	})
 	faults := harness.NewFaults(churn, nodes+2)
 

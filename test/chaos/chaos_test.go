@@ -55,6 +55,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 		// path under faults, not a rarity.
 		SnapshotThreshold: []int{0, 0, 5, 12, 40}[rng.Intn(5)],
 		CheckQuorum:       rng.Intn(2) == 0,
+		MaxAppendBytes:    []int{0, 0, 80, 200}[rng.Intn(4)],
 		Network: harness.NetworkConfig{
 			MinDelay: 1,
 			MaxDelay: 1 + rng.Intn(8),

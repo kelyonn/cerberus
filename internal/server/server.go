@@ -318,11 +318,36 @@ func (s *Server) run(ctx context.Context) error {
 		case op := <-s.ops:
 			op()
 		}
+		// Batching: whatever else is already waiting is handled in the same pass,
+		// so the fsync and the AppendEntries that follow are shared by every
+		// request that piled up while the last fsync was in progress. Without
+		// this, throughput is one entry per fsync.
+		s.drainPending(inbound)
 		if err := s.drain(); err != nil {
 			return err
 		}
 	}
 }
+
+// drainPending handles events that are already queued, up to a bound so a flood
+// cannot starve the persist/send/apply step.
+func (s *Server) drainPending(inbound <-chan raft.Message) {
+	for i := 0; i < maxBatch; i++ {
+		select {
+		case op := <-s.ops:
+			op()
+		case m := <-inbound:
+			s.ctr.msgsIn.Add(1)
+			if err := s.node.Step(m); err != nil {
+				s.log.Warn("step failed", "type", m.Type, "from", m.From, "err", err)
+			}
+		default:
+			return
+		}
+	}
+}
+
+const maxBatch = 512
 
 // drain performs everything the core has asked for, in the order I5 demands.
 func (s *Server) drain() error {

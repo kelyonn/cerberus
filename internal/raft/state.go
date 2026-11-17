@@ -152,6 +152,13 @@ type Message struct {
 	// Snapshot is immutable once sent.
 	Snapshot *Snapshot
 
+	// MsgAppResp, on rejection only — the fast-backup hint (§5.3 footnote,
+	// RAFT_DESIGN.md §4.1). RejectIndex is where the leader should retry from;
+	// RejectTerm, if non-zero, is the term of the conflicting entry the follower
+	// holds at PrevLogIndex, letting the leader skip that whole term at once.
+	RejectIndex uint64
+	RejectTerm  uint64
+
 	// MsgAppResp and MsgSnapResp, on success only: the highest index the follower now holds that
 	// is known to agree with the leader. This becomes the leader's matchIndex
 	// for that follower — knowledge, never a guess. See RAFT_DESIGN.md §1.

@@ -320,3 +320,42 @@ func TestAddServerToRunningCluster(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// testing.B variants of the helpers, for bench_test.go.
+func freeAddrsB(b *testing.B, n int) []string {
+	b.Helper()
+	var out []string
+	var ls []net.Listener
+	for i := 0; i < n; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			b.Fatal(err)
+		}
+		ls = append(ls, l)
+		out = append(out, l.Addr().String())
+	}
+	for _, l := range ls {
+		l.Close()
+	}
+	return out
+}
+
+func (tc *testCluster) startB(b *testing.B, id uint64) {
+	b.Helper()
+	peers := map[uint64]string{}
+	for k, v := range tc.addrs {
+		peers[k] = v
+	}
+	s, err := New(Config{
+		ID: id, Addr: tc.addrs[id], Peers: peers, DataDir: tc.dir,
+		SnapshotThreshold: tc.thresh, Seed: int64(id) * 101,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		b.Fatalf("starting node %d: %v", id, err)
+	}
+	if err := s.Start(); err != nil {
+		b.Fatalf("starting node %d: %v", id, err)
+	}
+	tc.servers[id] = s
+}

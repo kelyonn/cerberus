@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -21,6 +22,11 @@ type Config struct {
 	// to a running cluster. It neither votes nor campaigns until the leader's log
 	// tells it what the configuration is.
 	Join bool
+
+	// MaxAppendBytes bounds the entries in one AppendEntries message, so a far
+	// behind follower is fed in pieces rather than one enormous message, and a
+	// pipelined stream of messages has a natural window. 0 means 256 KiB.
+	MaxAppendBytes int
 
 	// CheckQuorum makes a leader step down if it has not heard from a quorum
 	// within an election timeout, and makes it ignore vote requests while it has
@@ -85,6 +91,17 @@ type Node struct {
 
 	checkQuorum  bool
 	recentActive map[uint64]bool
+
+	maxAppendBytes int
+	// replicating[peer] is true once a follower has acknowledged our log: from
+	// then on entries are streamed to it optimistically, without waiting for each
+	// acknowledgement (pipelining). False means "probing": one message at a
+	// time until we learn where its log matches ours.
+	replicating map[uint64]bool
+	// dirty: entries were appended since the last broadcast. Several proposals
+	// in one driver iteration therefore cost one AppendEntries per follower and
+	// one fsync, not one each (batching).
+	dirty bool
 
 	// Persistent state (Figure 2). currentTerm and votedFor reach disk via
 	// Ready.HardState before any message that depends on them is sent.
@@ -177,6 +194,8 @@ func New(c Config) (*Node, error) {
 		baseConf:         base,
 		checkQuorum:      c.CheckQuorum,
 		recentActive:     make(map[uint64]bool),
+		replicating:      make(map[uint64]bool),
+		maxAppendBytes:   cmp.Or(c.MaxAppendBytes, 256<<10),
 		log:              newLog(),
 		role:             RoleFollower,
 		votedFor:         None,
@@ -390,21 +409,32 @@ func (n *Node) Propose(cmd []byte) error {
 	})
 }
 
-// appendAndBroadcast appends one entry to the leader's own log and pushes it out.
+// appendAndBroadcast appends one entry to the leader's own log. The broadcast is
+// deferred to Ready (flushAppends), so every entry appended during one driver
+// iteration goes out in a single message per follower.
 func (n *Node) appendAndBroadcast(e Entry) error {
 	if err := n.log.append(e); err != nil {
 		return err
 	}
 	// The leader trivially holds what it just wrote. Recording it here keeps the
-	// commit rule uniform: it counts matchIndex across all peers including self,
+	// commit rule uniform: it counts matchIndex across all voters including self,
 	// with no special case for the leader.
 	n.matchIndex[n.id] = n.log.lastIndex()
 	n.nextIndex[n.id] = n.log.lastIndex() + 1
 	if e.Type == EntryConfChange {
 		n.afterAppendConf(e)
 	}
-	n.broadcastAppend()
+	n.dirty = true
+	// With no other voter there is nobody to wait for.
+	n.maybeCommit()
 	return nil
+}
+
+// flushAppends sends pending entries. Called from Ready.
+func (n *Node) flushAppends() {
+	if n.dirty && n.role == RoleLeader {
+		n.broadcastAppend()
+	}
 }
 
 // NotLeaderError is returned by Propose on a non-leader. Leader is the node the
@@ -495,6 +525,7 @@ func (n *Node) becomeLeader() {
 	}
 	n.snapSent = make(map[uint64]uint64)
 	n.ackRound = make(map[uint64]uint64)
+	n.replicating = make(map[uint64]bool)
 	n.reads, n.roundQueued = nil, false
 
 	// appendAndBroadcast sets our own matchIndex and sends to everyone.
@@ -529,6 +560,7 @@ func (n *Node) hardState() HardState {
 // without an intervening Advance returns the same work twice, which is
 // deliberate: it means a driver that crashes mid-cycle simply redoes it.
 func (n *Node) Ready() Ready {
+	n.flushAppends()
 	rd := Ready{
 		Snapshot:         n.pendingSnap,
 		ReadStates:       slices.Clone(n.readStates),
@@ -537,7 +569,12 @@ func (n *Node) Ready() Ready {
 		CommittedEntries: n.log.nextCommittedEntries(),
 		Messages:         slices.Clone(n.msgs),
 	}
-	if hs := n.hardState(); hs != n.prevHardState {
+	// Only Term and Vote force a HardState write. They are the promises Figure 2
+	// says must survive a crash. Commit rides along whenever one is written, but
+	// a change in commitIndex ALONE is not worth a write: it is re-derivable (a
+	// restarted node relearns it from the leader), and persisting it costs a
+	// full atomic file replace — three fsyncs — on every commit. ADR-010.
+	if hs := n.hardState(); hs.Term != n.prevHardState.Term || hs.Vote != n.prevHardState.Vote {
 		rd.HardState = &hs
 	}
 	n.pending, n.hasPending = rd, true

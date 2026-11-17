@@ -9,6 +9,7 @@ import "slices"
 // receiver runs the full consistency check on it — which is how a heartbeat
 // carries commitIndex forward and how a lagging follower gets discovered.
 func (n *Node) broadcastAppend() {
+	n.dirty = false
 	for _, peer := range n.members() { // sorted: invariant I3
 		if peer == n.id {
 			continue
@@ -39,16 +40,25 @@ func (n *Node) sendAppend(to uint64) {
 		return
 	}
 
+	ents := n.log.sliceLimited(next, n.log.lastIndex()+1, n.maxAppendBytes)
 	n.send(Message{
 		Type:         MsgApp,
 		To:           to,
 		Term:         n.currentTerm,
 		PrevLogIndex: prevIndex,
 		PrevLogTerm:  prevTerm,
-		Entries:      n.log.slice(next, n.log.lastIndex()+1),
+		Entries:      ents,
 		LeaderCommit: n.log.committed,
 		Round:        n.round,
 	})
+
+	// Pipelining: once a follower has proven it tracks our log, assume this
+	// message will land and aim the next one past it, instead of resending the
+	// same entries until the acknowledgement round-trips. If the assumption
+	// fails the follower rejects, and handleAppendResp drops back to probing.
+	if n.replicating[to] && len(ents) > 0 {
+		n.nextIndex[to] = ents[len(ents)-1].Index + 1
+	}
 }
 
 // handleAppend processes an AppendEntries from a leader. Figure 2, receiver
@@ -75,7 +85,15 @@ func (n *Node) handleAppend(m Message) error {
 	// identical. If it fails, the leader will retry with a lower nextIndex until
 	// it finds the point where the two logs converge.
 	if !n.log.matches(m.PrevLogIndex, m.PrevLogTerm) {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.currentTerm, Success: false, Round: m.Round})
+		// Fast backup (§5.3 footnote): say where our log and the leader's part
+		// ways, so it can skip a whole term per round trip instead of one entry.
+		rejIdx, rejTerm := n.log.lastIndex()+1, uint64(0)
+		if m.PrevLogIndex <= n.log.lastIndex() {
+			rejTerm, _ = n.log.termAt(m.PrevLogIndex)
+			rejIdx = n.log.firstIndexOfTerm(m.PrevLogIndex)
+		}
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.currentTerm, Success: false, Round: m.Round,
+			RejectIndex: rejIdx, RejectTerm: rejTerm})
 		return nil
 	}
 
@@ -173,16 +191,25 @@ func (n *Node) handleAppendResp(m Message) {
 	n.ackReadRound(m.From, m.Round)
 
 	if !m.Success {
-		// The follower's log diverges from where we guessed. Back nextIndex off
-		// by one and try again.
-		//
-		// One index per round trip is O(log length) RPCs to resynchronize a
-		// badly diverged follower. RAFT_DESIGN.md §4.1 describes the fast-backup
-		// optimization that skips a whole term per round trip; it is step 10 of
-		// the implementation order, deliberately after correctness.
-		if n.nextIndex[m.From] > 1 {
-			n.nextIndex[m.From]--
+		// The follower's log diverges from where we guessed. Choose where to
+		// retry from using its hint rather than backing off one entry at a time.
+		next := m.RejectIndex
+		if m.RejectTerm != 0 {
+			// If we also hold entries of the follower's conflicting term, the
+			// logs agree at least through our LAST such entry's term boundary;
+			// retry just after it. If we hold none, the whole term is foreign
+			// to us and the follower must discard all of it.
+			if li := n.log.lastIndexOfTerm(m.RejectTerm); li > 0 {
+				next = li + 1
+			}
 		}
+		// Never move forward on a rejection, and never below what the follower
+		// has already proven it holds: matchIndex is knowledge, nextIndex only a
+		// guess, and a stale or duplicated rejection must not undo either.
+		next = min(next, n.nextIndex[m.From]-1)
+		next = max(next, n.matchIndex[m.From]+1, 1)
+		n.nextIndex[m.From] = next
+		n.replicating[m.From] = false
 		n.sendAppend(m.From)
 		return
 	}
@@ -193,12 +220,23 @@ func (n *Node) handleAppendResp(m Message) {
 	if m.MatchIndex > n.matchIndex[m.From] {
 		n.matchIndex[m.From] = m.MatchIndex
 	}
-	n.nextIndex[m.From] = n.matchIndex[m.From] + 1
+	if n.replicating[m.From] {
+		// Pipelined: we are already ahead of this acknowledgement.
+		n.nextIndex[m.From] = max(n.nextIndex[m.From], n.matchIndex[m.From]+1)
+	} else {
+		n.nextIndex[m.From] = n.matchIndex[m.From] + 1
+		n.replicating[m.From] = true
+	}
 
 	if n.maybeCommit() {
 		// Tell the followers about the new commitIndex promptly rather than
 		// waiting for the next heartbeat, so they can apply.
 		n.broadcastAppend()
+		return
+	}
+	// More to send, and nothing in flight that already covers it.
+	if n.nextIndex[m.From] <= n.log.lastIndex() {
+		n.sendAppend(m.From)
 	}
 }
 

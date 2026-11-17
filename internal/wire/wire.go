@@ -126,7 +126,7 @@ func takeSnapshot(b []byte) (raft.Snapshot, []byte, error) {
 
 // EncodeMessage serialises a Raft message. Layout:
 //
-//	type u8 | flags u8 | 10 x u64 | nentries u32 | entries (u32 len + entry)... | snapshot?
+//	type u8 | flags u8 | 12 x u64 | nentries u32 | entries (u32 len + entry)... | snapshot?
 //
 // flags: bit0 Success, bit1 carries a snapshot.
 func EncodeMessage(m raft.Message) []byte {
@@ -143,6 +143,7 @@ func EncodeMessage(m raft.Message) []byte {
 	for _, v := range []uint64{
 		m.From, m.To, m.Term, m.LastLogIndex, m.LastLogTerm,
 		m.PrevLogIndex, m.PrevLogTerm, m.LeaderCommit, m.MatchIndex, m.Round,
+		m.RejectIndex, m.RejectTerm,
 	} {
 		b = binary.BigEndian.AppendUint64(b, v)
 	}
@@ -158,7 +159,7 @@ func EncodeMessage(m raft.Message) []byte {
 }
 
 func DecodeMessage(b []byte) (raft.Message, error) {
-	if len(b) < 2+10*8+4 {
+	if len(b) < 2+12*8+4 {
 		return raft.Message{}, errShort
 	}
 	m := raft.Message{Type: raft.MsgType(b[0])}
@@ -168,6 +169,7 @@ func DecodeMessage(b []byte) (raft.Message, error) {
 	for _, dst := range []*uint64{
 		&m.From, &m.To, &m.Term, &m.LastLogIndex, &m.LastLogTerm,
 		&m.PrevLogIndex, &m.PrevLogTerm, &m.LeaderCommit, &m.MatchIndex, &m.Round,
+		&m.RejectIndex, &m.RejectTerm,
 	} {
 		*dst = binary.BigEndian.Uint64(b)
 		b = b[8:]
