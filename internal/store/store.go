@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/kelyonn/cerberus/internal/raft"
@@ -18,6 +19,7 @@ type Store struct {
 	mu       sync.RWMutex
 	data     map[string][]byte
 	sessions map[uint64]session
+	addrs    map[uint64]string // node ID -> listen address (KindSetAddr)
 }
 
 // session remembers a client's latest command and its outcome. §6.3 / PRD §4.2.
@@ -30,7 +32,7 @@ type session struct {
 }
 
 func New() *Store {
-	return &Store{data: make(map[string][]byte), sessions: make(map[uint64]session)}
+	return &Store{data: make(map[string][]byte), sessions: make(map[uint64]session), addrs: make(map[uint64]string)}
 }
 
 // Apply executes one committed entry. No-ops and configuration entries belong to
@@ -86,6 +88,13 @@ func (s *Store) execute(c Command) Result {
 		_, found := s.data[c.Key]
 		delete(s.data, c.Key)
 		return Result{OK: true, Found: found}
+	case KindSetAddr:
+		id, err := strconv.ParseUint(c.Key, 10, 64)
+		if err != nil {
+			return Result{} // identical no-op on every replica
+		}
+		s.addrs[id] = string(c.Value)
+		return Result{OK: true}
 	case KindCAS:
 		cur, found := s.data[c.Key]
 		match := (c.ExpectNone && !found) || (!c.ExpectNone && found && bytes.Equal(cur, c.Expected))
@@ -105,6 +114,25 @@ func (s *Store) Get(key string) ([]byte, bool) {
 	defer s.mu.RUnlock()
 	v, ok := s.data[key]
 	return slices.Clone(v), ok
+}
+
+// Addr returns a member's recorded address.
+func (s *Store) Addr(id uint64) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok := s.addrs[id]
+	return a, ok
+}
+
+// Addrs returns a copy of the address table.
+func (s *Store) Addrs() map[uint64]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[uint64]string, len(s.addrs))
+	for k, v := range s.addrs {
+		out[k] = v
+	}
+	return out
 }
 
 // Len is the number of keys.
@@ -161,6 +189,17 @@ func (s *Store) Snapshot() ([]byte, error) {
 		b = append(b, flags)
 		b = appendBytes(b, sess.result.Value)
 	}
+
+	aids := make([]uint64, 0, len(s.addrs))
+	for id := range s.addrs {
+		aids = append(aids, id)
+	}
+	slices.Sort(aids)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(aids)))
+	for _, id := range aids {
+		b = binary.BigEndian.AppendUint64(b, id)
+		b = appendBytes(b, []byte(s.addrs[id]))
+	}
 	return b, nil
 }
 
@@ -207,12 +246,30 @@ func (s *Store) Restore(b []byte) error {
 			OK: flags&1 != 0, Found: flags&2 != 0, Stale: flags&4 != 0, Value: val,
 		}}
 	}
+	if len(b) < 4 {
+		return errShort
+	}
+	n = int(binary.BigEndian.Uint32(b))
+	b = b[4:]
+	addrs := make(map[uint64]string, n)
+	for i := 0; i < n; i++ {
+		if len(b) < 8 {
+			return errShort
+		}
+		id := binary.BigEndian.Uint64(b)
+		a, rest, err := takeBytes(b[8:])
+		if err != nil {
+			return err
+		}
+		b = rest
+		addrs[id] = string(a)
+	}
 	if len(b) != 0 {
 		return fmt.Errorf("store: %d trailing bytes in snapshot", len(b))
 	}
 
 	s.mu.Lock()
-	s.data, s.sessions = data, sessions
+	s.data, s.sessions, s.addrs = data, sessions, addrs
 	s.mu.Unlock()
 	return nil
 }

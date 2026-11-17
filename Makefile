@@ -1,4 +1,4 @@
-.PHONY: help build sim sim-msgs test race determinism chaos linz soak bench lint fmt clean
+.PHONY: help build sim sim-msgs test race determinism chaos linz integration soak bench lint fmt clean
 
 SEEDS  ?= 500
 STEPS  ?= 5000
@@ -9,7 +9,9 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-build: ## Build the simulator into ./bin
+build: ## Build cerberusd, cerberusctl and cerberussim into ./bin
+	go build -o bin/cerberusd ./cmd/cerberusd
+	go build -o bin/cerberusctl ./cmd/cerberusctl
 	go build -o bin/cerberussim ./cmd/cerberussim
 
 sim: ## Watch a cluster elect, replicate, partition, crash and recover
@@ -27,14 +29,17 @@ determinism: ## D1-D4: same seed twice must produce identical state hashes
 chaos: ## Randomized fault injection with invariant checking
 	go test -run TestRandomized -count=1 ./test/chaos -seeds=$(SEEDS) -steps=$(STEPS)
 
-linz: ## Linearizability checking - NOT YET IMPLEMENTED (needs the KV layer, step 6)
-	@echo "not yet implemented: needs internal/store first (RAFT_DESIGN.md section 10, step 6)"
-	@echo "the Porcupine model and history recording land in ./test/linz"
-	@exit 1
+linz: ## Linearizability: Porcupine over randomized fault-injected histories
+	go test -count=1 -run TestLinearizability ./test/linz -seeds=$(SEEDS)
 
-soak: ## Long run - 10k seeds x 50k steps. Slow; nightly.
-	go test -run TestRandomized -count=1 -timeout=6h ./test/chaos \
+integration: build ## 3 real processes, real gRPC, SIGKILL restarts
+	go test -count=1 -tags integration -timeout 20m ./test/integration
+
+soak: ## Long run - 10k seeds x 50k steps of chaos, then 10k linearizability seeds. Slow; nightly.
+	go test -run TestRandomized -count=1 -timeout=12h ./test/chaos \
 		-seeds=10000 -steps=50000
+	go test -run TestLinearizability -count=1 -timeout=12h ./test/linz \
+		-seeds=10000 -steps=6000
 
 bench: ## Benchmarks against the PRD section 6 targets
 	go test -run=XXX -bench=. -benchmem ./...

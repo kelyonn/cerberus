@@ -1,0 +1,44 @@
+# A 3-node Cerberus cluster.
+#
+#   docker compose up -d
+#   docker compose run --rm ctl put greeting hello
+#   docker compose run --rm ctl get greeting
+#   docker compose run --rm ctl status
+#   docker compose kill node1          # kill the leader, then `ctl get` again
+#
+# Node 4 is the "add a server to a running cluster" demo:
+#   docker compose --profile join up -d node4
+#   docker compose run --rm ctl add 4 node4:7000
+x-node: &node
+  build: .
+  restart: unless-stopped
+
+services:
+  node1:
+    <<: *node
+    command: ["-id=1", "-addr=:7000", "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-data=/data", "-debug-addr=:8000"]
+    volumes: ["node1:/data"]
+    ports: ["8001:8000"]
+  node2:
+    <<: *node
+    command: ["-id=2", "-addr=:7000", "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-data=/data", "-debug-addr=:8000"]
+    volumes: ["node2:/data"]
+    ports: ["8002:8000"]
+  node3:
+    <<: *node
+    command: ["-id=3", "-addr=:7000", "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-data=/data", "-debug-addr=:8000"]
+    volumes: ["node3:/data"]
+    ports: ["8003:8000"]
+  node4:
+    <<: *node
+    profiles: ["join"]
+    command: ["-id=4", "-addr=:7000", "-join", "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-data=/data", "-debug-addr=:8000"]
+    volumes: ["node4:/data"]
+    ports: ["8004:8000"]
+
+  ctl:
+    build: .
+    profiles: ["tools"]
+    entrypoint: ["/usr/local/bin/cerberusctl", "-addrs=node1:7000,node2:7000,node3:7000"]
+
+volumes: {node1: {}, node2: {}, node3: {}, node4: {}}

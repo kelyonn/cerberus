@@ -210,3 +210,23 @@ func TestSnapshotRestoreRoundTripRandom(t *testing.T) {
 		t.Fatal("expected error for truncated snapshot")
 	}
 }
+
+func TestSetAddrIsReplicatedStateAndSurvivesSnapshot(t *testing.T) {
+	s := New()
+	s.ApplyCommand(Command{Kind: KindSetAddr, Key: "4", Value: []byte("10.0.0.4:7000")})
+	s.ApplyCommand(Command{Kind: KindSetAddr, Key: "not-a-number", Value: []byte("x")}) // ignored, deterministically
+	if a, ok := s.Addr(4); !ok || a != "10.0.0.4:7000" {
+		t.Fatalf("addr = %q, %v", a, ok)
+	}
+	snap, _ := s.Snapshot()
+	r := New()
+	if err := r.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := r.Addr(4); a != "10.0.0.4:7000" {
+		t.Fatalf("restored addr = %q", a)
+	}
+	if len(r.Addrs()) != 1 {
+		t.Fatalf("addrs = %v", r.Addrs())
+	}
+}

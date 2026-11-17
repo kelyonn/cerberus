@@ -19,6 +19,11 @@ const (
 	KindPut Kind = iota + 1
 	KindDelete
 	KindCAS
+	// KindSetAddr records where a cluster member listens. Key is the node ID in
+	// decimal, Value the address. It lives in the replicated state machine so
+	// every node learns a newcomer's address through the log (and snapshots
+	// carry it), instead of through configuration files that can disagree.
+	KindSetAddr
 )
 
 func (k Kind) String() string {
@@ -29,6 +34,8 @@ func (k Kind) String() string {
 		return "delete"
 	case KindCAS:
 		return "cas"
+	case KindSetAddr:
+		return "set-addr"
 	}
 	return fmt.Sprintf("kind(%d)", uint8(k))
 }
@@ -118,7 +125,7 @@ func DecodeCommand(b []byte) (Command, error) {
 	c.Key = string(key)
 	c.Value, c.Expected = val, exp
 	switch c.Kind {
-	case KindPut, KindDelete, KindCAS:
+	case KindPut, KindDelete, KindCAS, KindSetAddr:
 	default:
 		return Command{}, fmt.Errorf("store: unknown command kind %d", c.Kind)
 	}
