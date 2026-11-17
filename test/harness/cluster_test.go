@@ -222,3 +222,49 @@ func runFaultyScenario(t *testing.T, seed int64) uint64 {
 
 	return c.Hash()
 }
+
+// TestWholeClusterRestart — TESTING.md §7 scenario 9. Every node goes down at
+// once and comes back from disk alone. Nothing acknowledged may be lost and a
+// leader must emerge.
+func TestWholeClusterRestart(t *testing.T) {
+	for _, nodes := range []int{3, 5} {
+		for seed := int64(1); seed <= 10; seed++ {
+			t.Run(fmt.Sprintf("nodes=%d/seed=%d", nodes, seed), func(t *testing.T) {
+				c := NewCluster(t, ClusterConfig{Nodes: nodes, Seed: seed})
+				c.RunUntilLeader(500)
+				cmds := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+				for _, cmd := range cmds {
+					c.Propose(cmd)
+					c.Run(20)
+				}
+				c.Run(100)
+
+				before := make(map[uint64]uint64)
+				for _, id := range c.IDs() {
+					before[id] = c.Status(id).Commit
+					c.Crash(id)
+				}
+				for _, id := range c.IDs() {
+					c.Restart(id)
+				}
+				c.RunUntilLeader(1000)
+				c.Run(200)
+
+				for _, id := range c.IDs() {
+					if got := c.Status(id).Commit; got < before[id] {
+						t.Fatalf("node %d commit went backwards: %d -> %d", id, before[id], got)
+					}
+					applied := c.Applied(id)
+					if len(applied) != len(cmds) {
+						t.Fatalf("node %d applied %d commands after restart, want %d", id, len(applied), len(cmds))
+					}
+					for i := range cmds {
+						if !bytes.Equal(applied[i], cmds[i]) {
+							t.Fatalf("node %d applied[%d]=%q want %q", id, i, applied[i], cmds[i])
+						}
+					}
+				}
+			})
+		}
+	}
+}

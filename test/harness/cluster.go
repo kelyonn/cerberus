@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/kelyonn/cerberus/internal/raft"
+	"github.com/kelyonn/cerberus/internal/storage"
 )
 
 // TB is the slice of testing.TB the harness needs. Taking an interface rather
@@ -70,8 +71,7 @@ type Cluster struct {
 	now     uint64
 
 	// Simulated durable storage, one per node. Survives Crash.
-	hard   map[uint64]raft.HardState
-	stable map[uint64][]raft.Entry
+	stores map[uint64]*storage.Mem
 
 	// Simulated state machine: the entries each node has applied, in order.
 	// The real KV store arrives with step 6 of RAFT_DESIGN.md §10; for
@@ -96,8 +96,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		cfg:     cfg,
 		nodes:   make(map[uint64]*raft.Node),
 		rngs:    make(map[uint64]*rand.Rand),
-		hard:    make(map[uint64]raft.HardState),
-		stable:  make(map[uint64][]raft.Entry),
+		stores:  make(map[uint64]*storage.Mem),
 		applied: make(map[uint64][]raft.Entry),
 		crashed: make(map[uint64]bool),
 		checker: NewChecker(),
@@ -111,6 +110,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 
 	for _, id := range c.ids {
 		c.rngs[id] = rand.New(rand.NewSource(master.Int63()))
+		c.stores[id] = storage.NewMem()
 		n, err := raft.New(c.nodeConfig(id))
 		if err != nil {
 			t.Fatalf("harness: creating node %d: %v", id, err)
@@ -183,16 +183,19 @@ func (c *Cluster) drive(id uint64) {
 	// hardstate and the log segments; here they are just maps, but they survive
 	// Crash, which is the property that matters.
 	if rd.HardState != nil {
-		c.hard[id] = *rd.HardState
+		if err := c.stores[id].SetHardState(*rd.HardState); err != nil {
+			c.t.Fatalf("harness: node %d: persisting hardstate: %v", id, err)
+		}
 	}
-	if len(rd.Entries) > 0 {
-		c.storeEntries(id, rd.Entries)
+	if err := c.stores[id].Append(rd.Entries); err != nil {
+		c.t.Fatalf("harness: node %d: persisting entries: %v", id, err)
 	}
 
 	// 3. Only now may messages go out. INVARIANT I5. If this line moved above
 	// the two blocks over it, the cluster would still pass every happy-path
 	// test and would lose data on crash.
 	for _, m := range rd.Messages {
+		c.assertDurable(id, m)
 		c.net.Send(c.now, m)
 	}
 
@@ -208,30 +211,29 @@ func (c *Cluster) drive(id uint64) {
 	n.Advance()
 }
 
-// storeEntries writes entries to simulated durable storage, overwriting at their
-// index rather than blindly appending — a follower that resolved a conflict is
-// rewriting an index it already had.
-func (c *Cluster) storeEntries(id uint64, ents []raft.Entry) {
-	log := c.stable[id]
-	for _, e := range ents {
-		pos := int(e.Index) - 1
-		switch {
-		case pos < len(log):
-			log = log[:pos]
-			log = append(log, e)
-		case pos == len(log):
-			log = append(log, e)
-		default:
-			c.t.Fatalf("harness: node %d: gap in persisted log, index %d with %d entries stored",
-				id, e.Index, len(log))
+// assertDurable enforces invariant I5 from the outside: a promise must already
+// be on stable storage when the message making it leaves the node. If the
+// driver ordering were ever broken, this fails at the exact step.
+func (c *Cluster) assertDurable(id uint64, m raft.Message) {
+	c.t.Helper()
+	st := c.stores[id]
+	switch {
+	case m.Type == raft.MsgVoteResp && m.Success:
+		if hs := st.HardState(); hs.Term != m.Term || hs.Vote != m.To {
+			c.t.Fatalf("harness: tick %d, seed %d: I5 violated: node %d granted vote to %d in term %d but durable state is %+v",
+				c.now, c.cfg.Seed, id, m.To, m.Term, hs)
+		}
+	case m.Type == raft.MsgAppResp && m.Success:
+		if st.LastIndex() < m.MatchIndex {
+			c.t.Fatalf("harness: tick %d, seed %d: I5 violated: node %d acked index %d but durably holds only %d",
+				c.now, c.cfg.Seed, id, m.MatchIndex, st.LastIndex())
 		}
 	}
-	c.stable[id] = log
 }
 
 // --- faults -----------------------------------------------------------------
 
-// Crash kills a node. Volatile state is lost; the contents of hard and stable
+// Crash kills a node. Volatile state is lost; the contents of its Storage
 // survive, exactly as a SIGKILL would leave them.
 func (c *Cluster) Crash(id uint64) {
 	c.t.Helper()
@@ -241,7 +243,11 @@ func (c *Cluster) Crash(id uint64) {
 // Restart brings a crashed node back, rebuilding it from persisted state only.
 func (c *Cluster) Restart(id uint64) {
 	c.t.Helper()
-	n, err := raft.Restart(c.nodeConfig(id), c.hard[id], slices.Clone(c.stable[id]))
+	hs, _, ents, err := c.stores[id].InitialState()
+	if err != nil {
+		c.t.Fatalf("harness: recovering node %d: %v", id, err)
+	}
+	n, err := raft.Restart(c.nodeConfig(id), hs, ents)
 	if err != nil {
 		c.t.Fatalf("harness: restarting node %d: %v", id, err)
 	}

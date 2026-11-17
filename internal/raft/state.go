@@ -41,6 +41,32 @@ func (r Role) String() string {
 type Entry struct {
 	Term  uint64
 	Index uint64
+	Type  EntryType
+	Data  []byte
+}
+
+// EntryType distinguishes ordinary commands from configuration changes, which
+// the core itself must interpret (RAFT_DESIGN.md §8).
+type EntryType uint8
+
+const (
+	EntryNormal EntryType = iota
+	EntryConfChange
+)
+
+// ConfState is a cluster configuration: who votes and who is only learning.
+type ConfState struct {
+	Voters   []uint64
+	Learners []uint64
+}
+
+// Snapshot is a compacted prefix of the log plus the state machine at that
+// point. §7. Conf is the configuration as of Index; Data includes the session
+// table, because dedup must survive a restore (§6.3, CLAUDE.md section 8).
+type Snapshot struct {
+	Index uint64
+	Term  uint64
+	Conf  ConfState
 	Data  []byte
 }
 
