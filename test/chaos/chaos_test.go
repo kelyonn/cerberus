@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/kelyonn/cerberus/internal/store"
 	"github.com/kelyonn/cerberus/test/harness"
 )
 
@@ -50,6 +51,9 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 	c := harness.NewCluster(t, harness.ClusterConfig{
 		Nodes: nodes,
 		Seed:  seed,
+		// Half the seeds compact aggressively so InstallSnapshot is a common
+		// path under faults, not a rarity.
+		SnapshotThreshold: []int{0, 0, 5, 12, 40}[rng.Intn(5)],
 		Network: harness.NetworkConfig{
 			MinDelay: 1,
 			MaxDelay: 1 + rng.Intn(8),
@@ -65,6 +69,7 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 
 	crashed := make(map[uint64]bool)
 	proposals := 0
+	seqs := make(map[uint64]uint64)
 
 	for step := 0; step < steps; step++ {
 		// Roughly one fault every 40 ticks, and a write whenever there is a
@@ -74,11 +79,22 @@ func runSeed(t *testing.T, seed int64, steps, nodes int) {
 			injectFault(c, rng, ids, crashed)
 		case rng.Intn(12) == 0:
 			if _, ok := c.Leader(); ok {
-				c.Propose([]byte(fmt.Sprintf("s%d-op%d", seed, proposals)))
+				client := uint64(proposals%4 + 1)
+				seqs[client]++
+				c.Propose(store.Command{
+					ClientID: client, Seq: seqs[client], Kind: store.KindPut,
+					Key:   fmt.Sprintf("k%d", rng.Intn(6)),
+					Value: []byte(fmt.Sprintf("s%d-op%d", seed, proposals)),
+				}.Encode())
 				proposals++
 			}
 		}
 		c.Step()
+		if step%250 == 249 {
+			if err := c.CheckKVConsistency(); err != nil {
+				t.Fatalf("seed %d, step %d: %v", seed, step, err)
+			}
+		}
 	}
 
 	// Heal everything and let the cluster settle. Safety was asserted at every

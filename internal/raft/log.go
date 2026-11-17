@@ -150,6 +150,12 @@ func (l *raftLog) truncateFrom(i uint64) error {
 // term is the given term. This is the AppendEntries consistency check (§5.3):
 // it is what makes the Log Matching Property hold inductively.
 func (l *raftLog) matches(index, term uint64) bool {
+	if index < l.offset() {
+		// Compacted away. Everything at or below the snapshot is committed, and
+		// a committed entry agrees with every leader's log (Leader
+		// Completeness), so the consistency check is satisfied by construction.
+		return true
+	}
 	t, ok := l.termAt(index)
 	return ok && t == term
 }
@@ -189,4 +195,32 @@ func (l *raftLog) unstableEntries() []Entry {
 // machine. They go in Ready.CommittedEntries.
 func (l *raftLog) nextCommittedEntries() []Entry {
 	return l.slice(l.applied+1, l.committed+1)
+}
+
+// compactTo discards every entry up to and including index i, which becomes the
+// new sentinel (§7). Only entries the state machine has already absorbed may go:
+// the snapshot that replaces them is taken from that state machine.
+func (l *raftLog) compactTo(i uint64) error {
+	if i <= l.offset() {
+		return nil // already compacted past here
+	}
+	if i > l.applied {
+		return fmt.Errorf("raft: cannot compact to %d: only applied through %d", i, l.applied)
+	}
+	p, ok := l.pos(i)
+	if !ok {
+		return fmt.Errorf("raft: cannot compact to %d: log ends at %d", i, l.lastIndex())
+	}
+	rest := l.entries[p+1:]
+	l.entries = append([]Entry{{Index: i, Term: l.entries[p].Term}}, rest...)
+	return nil
+}
+
+// restore throws the whole log away and positions it just after a snapshot
+// received from the leader. §7: this is for a follower whose log holds no entry
+// matching the snapshot; one that does keeps its suffix instead (see
+// handleSnapshot).
+func (l *raftLog) restore(index, term uint64) {
+	l.entries = []Entry{{Index: index, Term: term}}
+	l.committed, l.applied, l.stabled = index, index, index
 }

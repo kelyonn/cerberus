@@ -25,13 +25,17 @@ func (n *Node) sendAppend(to uint64) {
 	}
 	prevIndex := next - 1
 
+	// A snapshot is already on its way; piling appends on top would only be
+	// rejected, and re-sending the snapshot on every heartbeat would be costly.
+	if n.snapshotInFlight(to) {
+		return
+	}
+
 	prevTerm, ok := n.log.termAt(prevIndex)
 	if !ok {
 		// The entry this follower needs has already been compacted away, so we
-		// cannot describe it. The fix is InstallSnapshot, which arrives with
-		// step 7 of RAFT_DESIGN.md §10. Until then there are no snapshots, so
-		// this branch is unreachable; skipping the peer keeps it harmless rather
-		// than sending a message with a fabricated prevLogTerm.
+		// cannot describe it with a prevLogTerm. §7: send the snapshot instead.
+		n.sendSnapshot(to)
 		return
 	}
 
@@ -43,6 +47,7 @@ func (n *Node) sendAppend(to uint64) {
 		PrevLogTerm:  prevTerm,
 		Entries:      n.log.slice(next, n.log.lastIndex()+1),
 		LeaderCommit: n.log.committed,
+		Round:        n.round,
 	})
 }
 
@@ -70,7 +75,7 @@ func (n *Node) handleAppend(m Message) error {
 	// identical. If it fails, the leader will retry with a lower nextIndex until
 	// it finds the point where the two logs converge.
 	if !n.log.matches(m.PrevLogIndex, m.PrevLogTerm) {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.currentTerm, Success: false})
+		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.currentTerm, Success: false, Round: m.Round})
 		return nil
 	}
 
@@ -140,6 +145,7 @@ func (n *Node) appendAndReply(m Message, toAppend []Entry) error {
 		Term:       n.currentTerm,
 		Success:    true,
 		MatchIndex: lastNewIndex,
+		Round:      m.Round,
 	})
 	return nil
 }
@@ -149,6 +155,10 @@ func (n *Node) handleAppendResp(m Message) {
 	if n.role != RoleLeader {
 		return
 	}
+
+	// Even a rejection proves the follower accepted our term, which is all a
+	// ReadIndex round needs (§6.4).
+	n.ackReadRound(m.From, m.Round)
 
 	if !m.Success {
 		// The follower's log diverges from where we guessed. Back nextIndex off

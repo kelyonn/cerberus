@@ -92,6 +92,8 @@ const (
 	MsgVoteResp
 	MsgApp
 	MsgAppResp
+	MsgSnap
+	MsgSnapResp
 )
 
 func (t MsgType) String() string {
@@ -104,6 +106,10 @@ func (t MsgType) String() string {
 		return "MsgApp"
 	case MsgAppResp:
 		return "MsgAppResp"
+	case MsgSnap:
+		return "MsgSnap"
+	case MsgSnapResp:
+		return "MsgSnapResp"
 	}
 	return "unknown"
 }
@@ -130,11 +136,23 @@ type Message struct {
 	Entries      []Entry
 	LeaderCommit uint64
 
+	// MsgApp / MsgAppResp — the ReadIndex round (§6.4, read.go). A leader stamps
+	// every AppendEntries with its current round and the follower echoes it, so
+	// a reply proves the follower still accepted this leader AFTER the read was
+	// requested.
+	Round uint64
+
 	// MsgVoteResp: was the vote granted.
 	// MsgAppResp:  did the append succeed.
 	Success bool
 
-	// MsgAppResp, on success only: the highest index the follower now holds that
+	// MsgSnap — InstallSnapshot (§7). The snapshot travels as one message; the
+	// transport is responsible for streaming it in chunks (ADR-009), which is
+	// why the paper's offset/done fields do not appear here. The pointed-to
+	// Snapshot is immutable once sent.
+	Snapshot *Snapshot
+
+	// MsgAppResp and MsgSnapResp, on success only: the highest index the follower now holds that
 	// is known to agree with the leader. This becomes the leader's matchIndex
 	// for that follower — knowledge, never a guess. See RAFT_DESIGN.md §1.
 	MatchIndex uint64
@@ -145,26 +163,45 @@ type Message struct {
 //
 // The driver must handle the fields in exactly this order:
 //
-//  1. persist HardState        (fsync)
+//  0. persist Snapshot, if any   (fsync)
+//  1. persist HardState          (fsync)
 //  2. append and persist Entries (fsync)
 //  3. send Messages
-//  4. apply CommittedEntries to the state machine
+//  4. restore the state machine from Snapshot, if any, THEN apply
+//     CommittedEntries to it
 //  5. call Advance()
 //
 // Steps 1 and 2 before step 3 is invariant I5. Doing it backwards lets a node
 // promise something it then forgets across a crash, which breaks Election Safety.
 type Ready struct {
+	Snapshot         *Snapshot
 	HardState        *HardState
 	Entries          []Entry
 	Messages         []Message
 	CommittedEntries []Entry
+
+	// ReadStates are linearizable reads whose leadership has been confirmed: the
+	// driver may serve each once the state machine has applied through Index.
+	ReadStates []ReadState
+	// DroppedReads are reads abandoned because this node lost leadership before
+	// confirming them; the client should retry elsewhere.
+	DroppedReads []uint64
+}
+
+// ReadState is a confirmed ReadIndex request.
+type ReadState struct {
+	ID    uint64 // the caller's identifier for the request
+	Index uint64 // the commit index recorded when the request was made
 }
 
 // IsEmpty reports whether there is no work to do, letting a driver skip the
 // whole persist/send/apply cycle.
 func (r Ready) IsEmpty() bool {
-	return r.HardState == nil &&
+	return r.Snapshot == nil &&
+		r.HardState == nil &&
 		len(r.Entries) == 0 &&
 		len(r.Messages) == 0 &&
-		len(r.CommittedEntries) == 0
+		len(r.CommittedEntries) == 0 &&
+		len(r.ReadStates) == 0 &&
+		len(r.DroppedReads) == 0
 }

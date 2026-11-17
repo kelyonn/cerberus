@@ -103,6 +103,28 @@ type Node struct {
 	// by Advance (or a second Ready before Advance) would double-count entries.
 	pending    Ready
 	hasPending bool
+
+	// snapshot is the latest snapshot this node holds, kept so a leader can send
+	// it. Never mutated after assignment: messages share the pointer.
+	snapshot *Snapshot
+	// pendingSnap is a snapshot received from a leader that the driver has not
+	// yet persisted and restored.
+	pendingSnap *Snapshot
+
+	// ReadIndex state (read.go). round numbers the leader's heartbeat rounds;
+	// ackRound[peer] is the highest round that peer has echoed; reads are
+	// requests awaiting a quorum of acks.
+	round       uint64
+	roundQueued bool
+	ackRound    map[uint64]uint64
+	reads       []readRequest
+	readStates  []ReadState
+	dropped     []uint64
+
+	// ticks is the logical clock, used only to time out snapshot transfers.
+	ticks uint64
+	// snapSent[peer] is the tick a snapshot was sent, present only while in flight.
+	snapSent map[uint64]uint64
 }
 
 // New creates a node in the follower role at term 0 with an empty log — the
@@ -131,6 +153,8 @@ func New(c Config) (*Node, error) {
 		nextIndex:        make(map[uint64]uint64, len(peers)),
 		matchIndex:       make(map[uint64]uint64, len(peers)),
 		votes:            make(map[uint64]bool, len(peers)),
+		snapSent:         make(map[uint64]uint64),
+		ackRound:         make(map[uint64]uint64),
 		electionTimeout:  c.ElectionTimeout,
 		heartbeatTimeout: c.HeartbeatTimeout,
 		rng:              c.Rand,
@@ -152,7 +176,11 @@ func New(c Config) (*Node, error) {
 // state. It is also why a nondeterministic Apply is so dangerous here — the
 // divergence it produces appears only after a restart and looks exactly like a
 // consensus bug.
-func Restart(c Config, hs HardState, entries []Entry) (*Node, error) {
+//
+// snap, if non-nil, is the latest durable snapshot: the log restarts just after
+// it, and the driver must restore the state machine from snap.Data before
+// replaying the entries that follow.
+func Restart(c Config, hs HardState, snap *Snapshot, entries []Entry) (*Node, error) {
 	n, err := New(c)
 	if err != nil {
 		return nil, err
@@ -161,6 +189,11 @@ func Restart(c Config, hs HardState, entries []Entry) (*Node, error) {
 	n.votedFor = hs.Vote
 	n.prevHardState = hs
 
+	if snap != nil {
+		cp := *snap
+		n.snapshot = &cp
+		n.log.restore(snap.Index, snap.Term)
+	}
 	if err := n.log.append(entries...); err != nil {
 		return nil, err
 	}
@@ -189,6 +222,7 @@ func (n *Node) resetElectionTimer() {
 // timer; a simulated hour costs a few hundred thousand cheap calls, which is
 // what lets the harness explore rare interleavings (ADR-002).
 func (n *Node) Tick() {
+	n.ticks++
 	if n.role == RoleLeader {
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.heartbeatTimeout {
@@ -212,13 +246,14 @@ func (n *Node) Step(m Message) error {
 	// term even if the message is otherwise something it would ignore.
 	switch {
 	case m.Term > n.currentTerm:
-		lead := m.From
-		if m.Type == MsgVote {
-			// A vote REQUEST does not tell us who the leader is, and it
-			// certainly does not grant the vote. It only moves us to the new
-			// term as a follower; the vote decision happens in handleVote,
-			// which still has to run the up-to-date check.
-			lead = None
+		// Only a message FROM a leader names one. A vote request does not tell
+		// us who the leader is, and certainly does not grant the vote — it only
+		// moves us to the new term as a follower, and the vote decision happens
+		// in handleVote after the up-to-date check. Responses carry no
+		// leadership claim either.
+		lead := None
+		if m.Type == MsgApp || m.Type == MsgSnap {
+			lead = m.From
 		}
 		n.becomeFollower(m.Term, lead)
 
@@ -231,6 +266,8 @@ func (n *Node) Step(m Message) error {
 			n.send(Message{Type: MsgVoteResp, To: m.From, Term: n.currentTerm, Success: false})
 		case MsgApp:
 			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.currentTerm, Success: false})
+		case MsgSnap:
+			n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.currentTerm, Success: false})
 		}
 		return nil
 	}
@@ -244,6 +281,10 @@ func (n *Node) Step(m Message) error {
 		return n.handleAppend(m)
 	case MsgAppResp:
 		n.handleAppendResp(m)
+	case MsgSnap:
+		return n.handleSnapshot(m)
+	case MsgSnapResp:
+		n.handleSnapshotResp(m)
 	default:
 		return fmt.Errorf("raft: unknown message type %d", m.Type)
 	}
@@ -291,6 +332,7 @@ func (e *NotLeaderError) Error() string {
 // --- role transitions -------------------------------------------------------
 
 func (n *Node) becomeFollower(term, lead uint64) {
+	n.abandonReads()
 	if term > n.currentTerm {
 		n.currentTerm = term
 		// A new term means the vote from the old term is meaningless. Clearing
@@ -352,6 +394,9 @@ func (n *Node) becomeLeader() {
 		n.nextIndex[peer] = n.log.lastIndex() + 1
 		n.matchIndex[peer] = 0
 	}
+	n.snapSent = make(map[uint64]uint64)
+	n.ackRound = make(map[uint64]uint64)
+	n.reads, n.roundQueued = nil, false
 
 	// appendAndBroadcast sets our own matchIndex and sends to everyone.
 	_ = n.appendAndBroadcast(Entry{
@@ -386,6 +431,9 @@ func (n *Node) hardState() HardState {
 // deliberate: it means a driver that crashes mid-cycle simply redoes it.
 func (n *Node) Ready() Ready {
 	rd := Ready{
+		Snapshot:         n.pendingSnap,
+		ReadStates:       slices.Clone(n.readStates),
+		DroppedReads:     slices.Clone(n.dropped),
 		Entries:          n.log.unstableEntries(),
 		CommittedEntries: n.log.nextCommittedEntries(),
 		Messages:         slices.Clone(n.msgs),
@@ -418,9 +466,17 @@ func (n *Node) Advance() {
 	if rd.HardState != nil {
 		n.prevHardState = *rd.HardState
 	}
+	if rd.Snapshot != nil && n.pendingSnap == rd.Snapshot {
+		n.pendingSnap = nil
+	}
 	// Drop exactly the messages that were handed out. Anything queued since the
 	// Ready call stays put for the next cycle.
 	n.msgs = n.msgs[len(rd.Messages):]
+	n.readStates = n.readStates[len(rd.ReadStates):]
+	n.dropped = n.dropped[len(rd.DroppedReads):]
+	// Everything queued so far has now been handed out, so a later ReadIndex
+	// needs a fresh round: its request arrived after those messages were sent.
+	n.roundQueued = false
 
 	n.pending, n.hasPending = Ready{}, false
 }
@@ -441,6 +497,11 @@ type Status struct {
 	Commit    uint64
 	Applied   uint64
 	LastIndex uint64
+
+	// FirstIndex is the lowest entry still in the log; SnapIndex is the index the
+	// latest snapshot covers (0 if none). FirstIndex == SnapIndex+1 always.
+	FirstIndex uint64
+	SnapIndex  uint64
 }
 
 func (n *Node) Status() Status {
@@ -453,6 +514,9 @@ func (n *Node) Status() Status {
 		Commit:    n.log.committed,
 		Applied:   n.log.applied,
 		LastIndex: n.log.lastIndex(),
+
+		FirstIndex: n.log.firstIndex(),
+		SnapIndex:  n.log.offset(),
 	}
 }
 

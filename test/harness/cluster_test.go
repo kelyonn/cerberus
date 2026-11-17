@@ -192,9 +192,10 @@ func TestDifferentSeedsExploreDifferentSchedules(t *testing.T) {
 func runFaultyScenario(t *testing.T, seed int64) uint64 {
 	t.Helper()
 	c := NewCluster(t, ClusterConfig{
-		Nodes:   5,
-		Seed:    seed,
-		Network: NetworkConfig{MinDelay: 1, MaxDelay: 4, DropRate: 0.05, DupRate: 0.05},
+		Nodes:             5,
+		Seed:              seed,
+		SnapshotThreshold: 6,
+		Network:           NetworkConfig{MinDelay: 1, MaxDelay: 4, DropRate: 0.05, DupRate: 0.05},
 	})
 
 	// A second source for the workload itself, derived from the same seed so the
@@ -202,9 +203,9 @@ func runFaultyScenario(t *testing.T, seed int64) uint64 {
 	rng := rand.New(rand.NewSource(seed))
 
 	c.RunUntilLeader(1000)
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 40; i++ {
 		if _, ok := c.Leader(); ok {
-			c.Propose([]byte(fmt.Sprintf("cmd-%d", i)))
+			c.Propose(putCmd(uint64(i%3+1), uint64(i), fmt.Sprintf("k%d", i%5), fmt.Sprintf("cmd-%d", i)))
 		}
 		c.Run(10 + rng.Intn(20))
 	}

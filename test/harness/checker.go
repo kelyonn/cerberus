@@ -131,20 +131,26 @@ func (c *Checker) checkS2LeaderAppendOnly(ids []uint64, nodes map[uint64]*raft.N
 		now := nodes[id].LogEntries()
 
 		// Only comparable across observations within one leadership term.
-		if prev, ok := c.leaderLog[id]; ok && c.leaderTerm[id] == st.Term {
-			if len(now) < len(prev) {
+		// Compared by INDEX, not slice position: compaction moves the front of the
+		// log but must never change an entry that is still in it.
+		if prev, ok := c.leaderLog[id]; ok && c.leaderTerm[id] == st.Term && len(prev) > 0 {
+			lastPrev := prev[len(prev)-1].Index
+			if st.LastIndex < lastPrev {
 				return &Violation{
 					Property: "S2 Leader Append-Only",
-					Detail: fmt.Sprintf("node %d (leader, term %d) log shrank from %d to %d entries",
-						id, st.Term, len(prev), len(now)),
+					Detail: fmt.Sprintf("node %d (leader, term %d) log shrank from last index %d to %d",
+						id, st.Term, lastPrev, st.LastIndex),
 				}
 			}
-			for i := range prev {
-				if now[i].Index != prev[i].Index || now[i].Term != prev[i].Term {
+			for _, e := range prev {
+				if e.Index < st.FirstIndex {
+					continue // compacted into a snapshot, not rewritten
+				}
+				if t, ok := nodes[id].TermAt(e.Index); !ok || t != e.Term {
 					return &Violation{
 						Property: "S2 Leader Append-Only",
-						Detail: fmt.Sprintf("node %d (leader, term %d) rewrote entry at position %d: was %d@%d, now %d@%d",
-							id, st.Term, i, prev[i].Index, prev[i].Term, now[i].Index, now[i].Term),
+						Detail: fmt.Sprintf("node %d (leader, term %d) rewrote entry %d: was term %d, now term %d",
+							id, st.Term, e.Index, e.Term, t),
 					}
 				}
 			}
@@ -164,22 +170,22 @@ func (c *Checker) checkS3LogMatching(ids []uint64, nodes map[uint64]*raft.Node) 
 	for i := 0; i < len(ids); i++ {
 		for j := i + 1; j < len(ids); j++ {
 			a, b := nodes[ids[i]], nodes[ids[j]]
-			la, lb := a.LogEntries(), b.LogEntries()
+			sa, sb := a.Status(), b.Status()
 
-			maxIdx := uint64(len(la))
-			if uint64(len(lb)) < maxIdx {
-				maxIdx = uint64(len(lb))
-			}
+			// The comparable window: indices both logs can still describe. The
+			// sentinel at SnapIndex answers TermAt, so the window starts there.
+			lo := max(sa.SnapIndex, sb.SnapIndex)
+			hi := min(sa.LastIndex, sb.LastIndex)
 
 			// Walk down from the highest shared index looking for agreement;
 			// everything below the first agreeing entry must then match too.
-			for idx := maxIdx; idx >= 1; idx-- {
+			for idx := hi; idx >= lo && idx > 0; idx-- {
 				ta, oka := a.TermAt(idx)
 				tb, okb := b.TermAt(idx)
 				if !oka || !okb || ta != tb {
 					continue
 				}
-				for k := uint64(1); k <= idx; k++ {
+				for k := lo; k <= idx && k > 0; k++ {
 					ea, _ := a.TermAt(k)
 					eb, _ := b.TermAt(k)
 					if ea != eb {
@@ -248,6 +254,9 @@ func (c *Checker) checkS4LeaderCompleteness(ids []uint64, nodes map[uint64]*raft
 			}
 
 			got, ok := nodes[id].TermAt(idx)
+			if !ok && idx < st.FirstIndex {
+				continue // compacted into a snapshot, which covers only committed entries
+			}
 			if !ok {
 				return &Violation{
 					Property: "S4 Leader Completeness",
@@ -283,5 +292,22 @@ func (c *Checker) ObserveApply(node uint64, e raft.Entry) error {
 		}
 	}
 	c.applied[e.Index] = e
+	return nil
+}
+
+// ObserveSnapshot records a snapshot being installed into a state machine. A
+// snapshot stands in for every entry up to its index, so it must agree with
+// whatever any node has applied at that index (S5).
+func (c *Checker) ObserveSnapshot(node uint64, s raft.Snapshot) error {
+	if prev, seen := c.applied[s.Index]; seen && prev.Term != s.Term {
+		return &Violation{
+			Property: "S5 State Machine Safety",
+			Detail: fmt.Sprintf("node %d installed a snapshot at index %d term %d, but term %d was applied there elsewhere",
+				node, s.Index, s.Term, prev.Term),
+		}
+	}
+	if _, seen := c.applied[s.Index]; !seen {
+		c.applied[s.Index] = raft.Entry{Index: s.Index, Term: s.Term}
+	}
 	return nil
 }

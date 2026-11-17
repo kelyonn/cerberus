@@ -28,6 +28,12 @@ type ClusterConfig struct {
 	ElectionTimeout  int
 	HeartbeatTimeout int
 
+	// SnapshotThreshold, if > 0, makes every node compact its log once this many
+	// applied entries have accumulated past its last snapshot. Small values make
+	// snapshot transfer the common path, which is how the snapshot code gets
+	// exercised by the randomized suite rather than only by hand-written tests.
+	SnapshotThreshold int
+
 	// OnDeliver, if set, is called for every message that actually arrives —
 	// after drops and partitions have had their say. This is the observability
 	// hook from ARCHITECTURE.md §9: it is how you watch an election happen
@@ -83,6 +89,11 @@ type Cluster struct {
 	// The real KV state machine, one per node, fed by CommittedEntries.
 	kv map[uint64]*store.Store
 
+	// In-flight linearizable reads (reads.go).
+	reads     map[uint64]*readOp
+	readOrder []uint64
+	nextRead  uint64
+
 	crashed map[uint64]bool
 }
 
@@ -102,6 +113,7 @@ func NewCluster(t TB, cfg ClusterConfig) *Cluster {
 		rngs:    make(map[uint64]*rand.Rand),
 		stores:  make(map[uint64]*storage.Mem),
 		kv:      make(map[uint64]*store.Store),
+		reads:   make(map[uint64]*readOp),
 		applied: make(map[uint64][]raft.Entry),
 		crashed: make(map[uint64]bool),
 		checker: NewChecker(),
@@ -185,6 +197,14 @@ func (c *Cluster) drive(id uint64) {
 		return
 	}
 
+	// 0. A snapshot received from the leader goes to disk first: everything else
+	// in this Ready is positioned relative to it.
+	if rd.Snapshot != nil {
+		if err := c.stores[id].SaveSnapshot(*rd.Snapshot); err != nil {
+			c.t.Fatalf("harness: node %d: persisting snapshot: %v", id, err)
+		}
+	}
+
 	// 1 & 2. Persist. In the real implementation these are fsync'd writes to
 	// hardstate and the log segments; here they are just maps, but they survive
 	// Crash, which is the property that matters.
@@ -205,7 +225,17 @@ func (c *Cluster) drive(id uint64) {
 		c.net.Send(c.now, m)
 	}
 
-	// 4. Apply.
+	c.recordReads(id, rd)
+
+	// 4. Restore the state machine from the snapshot, then apply what follows it.
+	if rd.Snapshot != nil {
+		if err := c.checker.ObserveSnapshot(id, *rd.Snapshot); err != nil {
+			c.t.Fatalf("harness: tick %d, seed %d: %v", c.now, c.cfg.Seed, err)
+		}
+		if err := c.kv[id].Restore(rd.Snapshot.Data); err != nil {
+			c.t.Fatalf("harness: node %d: restoring snapshot: %v", id, err)
+		}
+	}
 	for _, e := range rd.CommittedEntries {
 		if err := c.checker.ObserveApply(id, e); err != nil {
 			c.t.Fatalf("harness: tick %d, seed %d: %v", c.now, c.cfg.Seed, err)
@@ -216,6 +246,35 @@ func (c *Cluster) drive(id uint64) {
 
 	// 5.
 	n.Advance()
+
+	c.serveReads(id)
+	c.maybeCompact(id)
+}
+
+// maybeCompact is the driver's snapshot policy: once enough entries have been
+// applied past the last snapshot, serialise the state machine and let Raft
+// discard the log behind it.
+func (c *Cluster) maybeCompact(id uint64) {
+	c.t.Helper()
+	if c.cfg.SnapshotThreshold <= 0 {
+		return
+	}
+	n := c.nodes[id]
+	st := n.Status()
+	if st.Applied < st.SnapIndex+uint64(c.cfg.SnapshotThreshold) {
+		return
+	}
+	data, err := c.kv[id].Snapshot()
+	if err != nil {
+		c.t.Fatalf("harness: node %d: serialising state machine: %v", id, err)
+	}
+	snap, err := n.Compact(st.Applied, data)
+	if err != nil {
+		c.t.Fatalf("harness: node %d: compacting at %d: %v", id, st.Applied, err)
+	}
+	if err := c.stores[id].SaveSnapshot(snap); err != nil {
+		c.t.Fatalf("harness: node %d: persisting snapshot: %v", id, err)
+	}
 }
 
 // assertDurable enforces invariant I5 from the outside: a promise must already
@@ -252,27 +311,44 @@ func (c *Cluster) assertDurable(id uint64, m raft.Message) {
 func (c *Cluster) Crash(id uint64) {
 	c.t.Helper()
 	c.crashed[id] = true
+	c.failReadsOn(id, ErrReadNodeDown)
 }
 
 // Restart brings a crashed node back, rebuilding it from persisted state only.
 func (c *Cluster) Restart(id uint64) {
 	c.t.Helper()
-	hs, _, ents, err := c.stores[id].InitialState()
+	hs, snap, ents, err := c.stores[id].InitialState()
 	if err != nil {
 		c.t.Fatalf("harness: recovering node %d: %v", id, err)
 	}
-	n, err := raft.Restart(c.nodeConfig(id), hs, ents)
+	n, err := raft.Restart(c.nodeConfig(id), hs, snap, ents)
 	if err != nil {
 		c.t.Fatalf("harness: restarting node %d: %v", id, err)
 	}
 	c.nodes[id] = n
 	c.applied[id] = nil // the state machine is rebuilt by replaying the log
 	c.kv[id] = store.New()
+	if snap != nil {
+		if err := c.kv[id].Restore(snap.Data); err != nil {
+			c.t.Fatalf("harness: node %d: restoring snapshot on restart: %v", id, err)
+		}
+	}
 	c.crashed[id] = false
 }
 
 // Partition isolates the listed groups from each other.
 func (c *Cluster) Partition(groups ...[]uint64) { c.net.Partition(groups...) }
+
+// Isolate cuts one node off from everyone else.
+func (c *Cluster) Isolate(id uint64) {
+	var rest []uint64
+	for _, o := range c.ids {
+		if o != id {
+			rest = append(rest, o)
+		}
+	}
+	c.net.Partition([]uint64{id}, rest)
+}
 
 // Heal removes all partitions.
 func (c *Cluster) Heal() { c.net.Heal() }
@@ -381,11 +457,14 @@ func (c *Cluster) Hash() uint64 {
 	h := fnv.New64a()
 	for _, id := range c.ids {
 		st := c.nodes[id].Status()
-		fmt.Fprintf(h, "n%d r%d t%d v%d c%d a%d|",
-			st.ID, st.Role, st.Term, st.Vote, st.Commit, st.Applied)
+		fmt.Fprintf(h, "n%d r%d t%d v%d c%d a%d s%d|",
+			st.ID, st.Role, st.Term, st.Vote, st.Commit, st.Applied, st.SnapIndex)
 		for _, e := range c.nodes[id].LogEntries() {
 			fmt.Fprintf(h, "%d@%d:%x,", e.Index, e.Term, e.Data)
 		}
+		// The state machine is part of the cluster's state too: a nondeterministic
+		// Apply or snapshot encoding changes this even when every log is equal.
+		h.Write(c.kv[id].Hash())
 		h.Write([]byte(";"))
 	}
 	return h.Sum64()
