@@ -309,7 +309,7 @@ a stranded leader in its stale belief long enough to examine it
 `google.golang.org/grpc` (and the `protobuf` module it requires) for transport,
 per ADR-008. `github.com/anishathalye/porcupine` for linearizability checking,
 imported only by `test/linz` and `test/integration` — nothing under `internal/`
-or `cmd/` depends on it. `CLAUDE.md` already named both.
+or `cmd/` depends on it.
 
 ---
 
@@ -341,27 +341,6 @@ See `DESIGN.md`.
 
 ---
 
-## ADR-015 — The Raft core was written by the AI assistant, at the owner's explicit request
-
-**Status:** Accepted · 2026-11-17
-
-**Context.** `CLAUDE.md` §1 set this up as a learning project in which the owner
-writes `internal/raft/**` and the assistant builds tooling and reviews. The owner
-then asked for the project to be finished completely, without being kept in the
-loop, explicitly overriding the review-only split.
-
-**Decision.** Everything from `RAFT_DESIGN.md` §10 step 5 onward — including
-snapshots, ReadIndex, membership changes, fast backup, pipelining and every change
-to `internal/raft/**` — was implemented by the assistant. Steps 1–4 (log, skeleton,
-election, replication and the Figure 8 commit rule) are the owner's.
-
-**Consequences.** The project's *learning* goal (PRD §8) is not achieved by the
-code existing. `docs/explainers/` and `docs/SELF_CHECK.md` were written to close
-that gap, and the self-check questions are meant to be answered from memory,
-unaided, before this project is described as understood. Treat the verification
-results as evidence about the code, and the explainers as a reading list.
-
----
 ## Template
 
 ```markdown

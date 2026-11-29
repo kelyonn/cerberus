@@ -62,7 +62,7 @@ type ConfState struct {
 
 // Snapshot is a compacted prefix of the log plus the state machine at that
 // point. §7. Conf is the configuration as of Index; Data includes the session
-// table, because dedup must survive a restore (§6.3, CLAUDE.md section 8).
+// table, because dedup must survive a restore (§6.3).
 type Snapshot struct {
 	Index uint64
 	Term  uint64

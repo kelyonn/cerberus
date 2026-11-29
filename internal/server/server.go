@@ -365,7 +365,7 @@ func (s *Server) drain() error {
 			}
 		}
 		// 1 & 2. HardState and entries are durable (fsync'd) BEFORE any message
-		// below leaves the process. Invariant I5, CLAUDE.md section 3.
+		// below leaves the process. Invariant I5 (docs/INVARIANTS.md).
 		if rd.HardState != nil {
 			if err := s.st.SetHardState(*rd.HardState); err != nil {
 				return fmt.Errorf("persisting hardstate: %w", err)
@@ -521,7 +521,7 @@ func (s *Server) maybeCompact() error {
 	return nil
 }
 
-// attrs prefixes the CLAUDE.md-mandated fields — nodeID, term, state,
+// attrs prefixes the fields every log line carries — nodeID, term, state,
 // commitIndex — onto a log line.
 func (s *Server) attrs(kv ...any) []any {
 	st := s.node.Status()
