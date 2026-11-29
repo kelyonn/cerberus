@@ -159,6 +159,105 @@ evidence that *something* is wrong, not evidence about *where*. Recording
 provenance — who claimed what, and when — is what turned an ambiguous accusation
 into an obvious answer, and it now stays in the checker permanently.
 
+## BUG-002 — A write whose caller gave up leaked its waiter forever
+
+**Found:** 2026-11-29 · code review of `internal/server` · regression test `TestCancelledWriteDoesNotLeakWaiter`
+**Invariant violated:** none (resource leak, outside the consensus core)
+**Severity:** memory leak under load and partitions
+
+### Symptom
+
+No test failed. Reading `Server.Propose` for the soak run, the `ctx.Done()` branch
+returned to the caller and did nothing else. The waiter registered for that log
+index stayed in `s.waiters`.
+
+### Trace
+
+The regression test reproduces it on a real three-node cluster over gRPC:
+
+```
+put warmup             -> ok (3 voters)
+stop both followers    -> leader has no quorum
+handleWrite(k=v), 300 ms deadline -> context deadline exceeded
+len(s.waiters) after 3 s -> 1        (expected 0)
+```
+
+### Root cause
+
+A waiter is removed in exactly two places: when its entry applies
+(`server.go`, the apply path) and when a snapshot overtakes it. An entry proposed
+by a leader that then loses its quorum does neither. It is never committed here,
+and it is usually truncated by the next leader, so nothing ever looks the waiter
+up again. Every timed-out request during a partition leaked one waiter and its
+channel. Reads had the same shape in `s.reads`.
+
+### Fix
+
+On `ctx.Done()`, `Propose` and `Read` schedule a delete on the driver goroutine,
+which owns both maps (`forget`). The delete only removes the waiter if the slot
+still holds the same one, so it cannot drop a newer waiter that reused the index.
+If the driver is saturated the cleanup is skipped rather than blocking a handler:
+a stale entry is cheaper than a stalled request path. Commit `ac50845`.
+
+### Why the tests missed it
+
+The simulator drives `internal/raft` directly and never goes through
+`internal/server`, and the real-process tests check outcomes, not the server's
+internal maps. The leak needs a caller that gives up while the leader cannot
+commit, which no existing test arranged. The new test asserts on `s.waiters`
+directly, and fails against the old code with `1 write waiter(s) leaked`.
+
+## BUG-003 — The follower commit bound was only safe by accident
+
+**Found:** 2026-11-17 while adding message size limits; re-run 2026-11-29 · seed `9` · `TestRandomized`
+**Invariant violated:** S5 (State Machine Safety), under the mutant
+**Severity:** a test-strength gap; would have been divergent applies in production
+
+### Symptom
+
+Raft's follower rule is `commitIndex = min(leaderCommit, index of last new entry)`.
+Replacing the second term with the follower's own last index (a common slip)
+passed every seed before `MaxAppendBytes` existed: an equivalent mutant. Once
+messages were capped, the same mutant fails within a dozen seeds:
+
+```
+harness: tick 593, seed 9: S5 State Machine Safety:
+  index 17 applied as term 6 elsewhere, but node 1 applied term 1
+```
+
+### Trace
+
+Instrumenting the mutated line shows the exact moment it fires:
+
+```
+n1 term=18, AppendEntries from n2: message covers up to index 16,
+   leaderCommit=31, n1's own last index=17  -> commits 17..17
+   n1's entry 17 has term 1 (stale, never committed)
+```
+
+### Root cause
+
+Node 1 still held `17@1`, written in term 1 by a leader that never committed it.
+The current leader's log has `17@6` there. The message from n2 only proves that n1
+matches the leader *up to index 16*; it says nothing about index 17. Bounding the
+commit by n1's own last index commits and applies the stale `17@1`, while every
+other node applies `17@6`.
+
+### Fix
+
+None needed in the shipped code: `replication.go` has always used the index of the
+last entry in the message, with a `TRAP` comment pointing at `RAFT_DESIGN.md` §4.
+What changed was the test. Before capped messages, every AppendEntries carried the
+follower all the way to the leader's last index, so the two bounds were always
+equal and nothing could tell them apart.
+
+### Why the tests missed it
+
+They did not miss a bug; they could not see a whole class of bugs. A rule that no
+reachable schedule exercises is decorative, and the seed count does not help.
+Mutating the rule on purpose is what showed the gap, and capping message size is
+what closed it.
+
 <!--
 Do not delete this comment.
 

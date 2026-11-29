@@ -359,3 +359,43 @@ func (tc *testCluster) startB(b *testing.B, id uint64) {
 	}
 	tc.servers[id] = s
 }
+
+// BUG-002: a write whose caller gives up must not leave its waiter behind. The
+// leader here has lost its quorum, so the entry never commits; before the fix
+// the waiter stayed in s.waiters forever, one leak per timed-out request.
+func TestCancelledWriteDoesNotLeakWaiter(t *testing.T) {
+	tc := newCluster(t, 3, 0)
+	c, _ := client.New(tc.clientAddrs())
+	defer c.Close()
+	if err := c.Put(ctx(t), "warmup", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	lid, _ := tc.leader()
+	for id := range tc.addrs {
+		if id != lid {
+			tc.stop(id)
+		}
+	}
+	s := tc.servers[lid]
+
+	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if r := s.handleWrite(short, &api.WriteReq{ClientID: 7, Seq: 1, Kind: "put", Key: "k", Value: []byte("v")}).(*api.WriteResp); r.OK {
+		t.Fatalf("write without a quorum succeeded: %+v", r)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var n int
+		if err := s.do(ctx(t), func() error { n = len(s.waiters); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d write waiter(s) leaked after the caller gave up", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
