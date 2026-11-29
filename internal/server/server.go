@@ -562,12 +562,14 @@ func (s *Server) do(ctx context.Context, f func() error) error {
 func (s *Server) Propose(ctx context.Context, cmd store.Command) (store.Result, error) {
 	data := cmd.Encode()
 	var w *writeWaiter
+	var index uint64
 	err := s.do(ctx, func() error {
 		if err := s.node.Propose(data); err != nil {
 			return err
 		}
 		st := s.node.Status()
 		w = &writeWaiter{term: st.Term, data: data, ch: make(chan writeResult, 1)}
+		index = st.LastIndex
 		s.waiters[st.LastIndex] = w
 		s.ctr.proposals.Add(1)
 		return nil
@@ -579,16 +581,33 @@ func (s *Server) Propose(ctx context.Context, cmd store.Command) (store.Result, 
 	case r := <-w.ch:
 		return r.res, r.err
 	case <-ctx.Done():
+		// The outcome is now unknown to this caller, who will retry with the same
+		// sequence number. Stop tracking the proposal so an entry that never
+		// applies here cannot leak its waiter forever.
+		s.forget(func() {
+			if s.waiters[index] == w {
+				delete(s.waiters, index)
+			}
+		})
 		return store.Result{}, ctx.Err()
+	}
+}
+
+// forget schedules best-effort cleanup on the driver goroutine.
+func (s *Server) forget(f func()) {
+	select {
+	case s.ops <- f:
+	default: // the driver is saturated; a stale waiter is cheaper than blocking a handler
 	}
 }
 
 // Read is a linearizable read via ReadIndex.
 func (s *Server) Read(ctx context.Context, key string) ([]byte, bool, error) {
 	var w *readWaiter
+	var id uint64
 	err := s.do(ctx, func() error {
 		s.nextRd++
-		id := s.nextRd
+		id = s.nextRd
 		if err := s.node.ReadIndex(id); err != nil {
 			return err
 		}
@@ -603,6 +622,7 @@ func (s *Server) Read(ctx context.Context, key string) ([]byte, bool, error) {
 	case r := <-w.ch:
 		return r.value, r.found, r.err
 	case <-ctx.Done():
+		s.forget(func() { delete(s.reads, id) })
 		return nil, false, ctx.Err()
 	}
 }
