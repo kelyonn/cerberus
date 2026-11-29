@@ -144,7 +144,7 @@ func (s *Store) Len() int {
 
 // Snapshot serialises the whole state machine — data AND session table.
 //
-// CLAUDE.md section 8: forget the session table and duplicate suppression
+// PRD §6.3: forgetting the session table and duplicate suppression
 // silently breaks after any restore. A client whose request was applied before
 // the snapshot would, on retry, be applied a second time.
 //
