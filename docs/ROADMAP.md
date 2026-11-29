@@ -7,6 +7,11 @@ deterministic fault injection, and machine-checked linearizability. Everything i
 
 **Budget:** ~60 hours, plus the Week 0 learning sprint (7h).
 
+**Status (2026-11-17):** S1–S11, S13–S19 and S21 are built and green (`make test`,
+`make determinism`, `make integration`). Open: S12 (no real bug writeup yet), S20
+(soak running), S22 (only BUG-001, a checker bug), S23 (learning self-check and the
+PRD §7 verification are not done).
+
 Organised as **sessions**, not days — placements make the calendar lumpy, so work
 in whatever blocks appear. Hours listed are for the consensus core; supporting work
 (harness, tooling, tests around the core) is marked ⚙.
@@ -102,8 +107,8 @@ deterministically.
 # Phase 2 — Store, network, verification · ~9h
 
 ### S8 — KV state machine · **2h** 🔴
-- [ ] `Apply`, `Get`, `Put`, `Delete`, `CAS` — fully deterministic
-- [ ] Session table: `(clientID, seqNum)` dedup with cached results
+- [x] `Apply`, `Get`, `Put`, `Delete`, `CAS` — fully deterministic
+- [x] Session table: `(clientID, seqNum)` dedup with cached results
 
 **⚙** command encoding, `TestDuplicateRequest`.
 
@@ -152,9 +157,9 @@ stopped here you'd still have a real project.
 # Phase 3 — Snapshots · ~9h
 
 ### S13 — Snapshot & compaction · **4h** 🔴
-- [ ] `Store.Snapshot()` / `Restore()` — **including the session table**
-- [ ] Log compaction, sentinel at `log[0]`, offset arithmetic throughout
-- [ ] Snapshot persistence and load on startup
+- [x] `Store.Snapshot()` / `Restore()` — **including the session table**
+- [x] Log compaction, sentinel at `log[0]`, offset arithmetic throughout
+- [x] Snapshot persistence and load on startup
 
 > The offset is why S1 insisted on methods. If any raw indexing survived, this is
 > where it detonates.
@@ -164,8 +169,8 @@ stopped here you'd still have a real project.
 ---
 
 ### S14 — InstallSnapshot · **3h** 🔴
-- [ ] Send path, triggered when `nextIndex` drops below the compaction point
-- [ ] Receive path, including "keep entries after a matching `lastIncludedIndex`"
+- [x] Send path, triggered when `nextIndex` drops below the compaction point
+- [x] Receive path, including "keep entries after a matching `lastIncludedIndex`"
 
 **⚙** `TestSnapshotCatchUp`.
 
@@ -180,9 +185,9 @@ falls out.
 # Phase 4 — Reads & membership · ~10h
 
 ### S16 — ReadIndex · **3h** 🟡
-- [ ] Record `commitIndex`, confirm leadership via heartbeat majority, wait for
+- [x] Record `commitIndex`, confirm leadership via heartbeat majority, wait for
       `lastApplied >= readIndex`
-- [ ] Batch reads across concurrent requests
+- [x] Batch reads across concurrent requests
 
 **⚙** `TestStaleRead` — partitioned ex-leader must not serve stale data.
 
@@ -191,17 +196,17 @@ falls out.
 ---
 
 ### S17 — Membership I · **4h** 🟡
-- [ ] Configuration as a log entry; adopt on **append**, not commit
-- [ ] Single-server add/remove, one change in flight
-- [ ] Learner state — catch up before being granted a vote
+- [x] Configuration as a log entry; adopt on **append**, not commit
+- [x] Single-server add/remove, one change in flight
+- [x] Learner state — catch up before being granted a vote
 
 **Read first:** paper §6, thesis §4.1.
 
 ---
 
 ### S18 — Membership II · **3h** 🟡
-- [ ] Leader steps down after committing its own removal
-- [ ] Disruptive-server suppression (`RAFT_DESIGN.md` §8)
+- [x] Leader steps down after committing its own removal
+- [x] Disruptive-server suppression (`RAFT_DESIGN.md` §8)
 
 **⚙** `TestMembershipUnderLoad`.
 
@@ -225,9 +230,9 @@ real `fsync` semantics, torn writes, socket behaviour.
 ---
 
 ### S21 — Performance · **3h** 🟢
-- [ ] Batch proposals into single `AppendEntries` rounds
-- [ ] Pipeline `AppendEntries` without waiting for responses
-- [ ] Fast backup with `conflictTerm` / `conflictIndex`
+- [x] Batch proposals into single `AppendEntries` rounds
+- [x] Pipeline `AppendEntries` without waiting for responses
+- [x] Fast backup with `conflictTerm` / `conflictIndex`
 
 **⚙** benchmarks against `docs/PRD.md` §6 targets.
 

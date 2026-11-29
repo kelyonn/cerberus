@@ -97,9 +97,9 @@ When the checker finds something, it goes into [`DESIGN.md`](DESIGN.md) with the
 
 ## Status
 
-**Working:** leader election, log replication and the commit rule, under fault injection, with all five invariants asserted on every step. 12,000 randomised seeds green.
+**Working:** leader election, log replication and the commit rule; durable storage; snapshots and `InstallSnapshot`; `ReadIndex` linearizable reads; single-server membership changes with learners; a gRPC transport and `cerberusd` / `cerberusctl`; all checked by five safety invariants on every simulated step, Porcupine linearizability, and real-process fault injection (`SIGKILL`, `SIGSTOP`, whole-cluster restart). 12,000 randomised seeds green.
 
-**Not yet:** persistent storage and a real transport (both simulated for now), the key-value state machine, snapshots, linearizable reads, and membership changes. See [ROADMAP.md](docs/ROADMAP.md).
+**Not yet:** the full 10,000 × 50,000 soak (running) and a second bug writeup in [`DESIGN.md`](DESIGN.md). See [ROADMAP.md](docs/ROADMAP.md).
 
 ## Reading
 

@@ -168,6 +168,200 @@ harness from ADR-003. Expect the first randomized run to fail immediately — th
 it working.
 
 ---
+
+## ADR-008 — gRPC with a hand-written codec, not generated protobuf
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** `ARCHITECTURE.md` §7 calls for gRPC. The usual route is `.proto`
+files plus `protoc` code generation, which adds a toolchain step and a pile of
+generated code to a repository whose point is that every line can be read.
+
+**Decision.** Use `google.golang.org/grpc` for transport, with its service
+descriptors written by hand and a registered custom codec (`internal/wire`). Raft
+messages and log entries use a hand-rolled big-endian binary layout; the small
+client API (`internal/api`) uses JSON. Both ends select the codec through the
+`cerberus` content-subtype.
+
+**Rejected.**
+- *Generated protobuf* — correct and standard, but the schema is a dozen fields
+  and the generated code would be larger than everything it replaces.
+- *`net/rpc` / raw TCP framing* — fewer dependencies, but loses HTTP/2
+  multiplexing, flow control and reconnection that the transport relies on.
+- *JSON for Raft traffic too* — entries are raw bytes; base64 inflation on the hot
+  path is pure cost.
+
+**Consequences.** The wire format is documented by one file (`wire.go`) and
+fuzzed against truncation. It is not interoperable with other languages without a
+reimplementation — irrelevant here. The log storage layer reuses the same entry
+encoding, so there is exactly one definition of how an `Entry` becomes bytes.
+
+---
+
+## ADR-009 — A snapshot travels as one message; chunking belongs to the transport
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** The paper's `InstallSnapshot` has `offset` and `done` fields so a
+large snapshot can be sent in pieces.
+
+**Decision.** `MsgSnap` carries the whole snapshot. The gRPC transport streams it
+in HTTP/2 frames underneath, which is the same chunking one layer down. The core
+has one fewer piece of per-follower state (a transfer cursor) and one fewer
+failure mode (a half-received snapshot that must be discarded on leader change).
+
+**Rejected.** *Chunked `InstallSnapshot` in the core* — faithful to the paper and
+necessary if the transport had a message size cap; gRPC's cap is configurable and
+set to 1 GiB (`transport.MaxMessage`).
+
+**Consequences.** A snapshot must fit in memory on both ends, which `ADR-006`
+already requires of the whole dataset. A leader sends at most one snapshot per
+follower per election timeout (`snapshotInFlight`), so a slow follower does not
+cause a retransmission storm.
+
+---
+
+## ADR-010 — `commitIndex` alone never forces a HardState write
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** `HardState` carries `Term`, `Vote` and `Commit`, and was rewritten
+whenever any of them changed. Writing it costs an atomic file replace: write
+temp, fsync, rename, fsync the directory. `commitIndex` changes on almost every
+batch. The first end-to-end benchmark measured 121 writes/s, almost all of it
+fsync time.
+
+**Decision.** Only a change in `Term` or `Vote` produces `Ready.HardState`.
+`Commit` is written whenever one of those is, but never on its own.
+
+**Rejected.** *Persisting `commitIndex` every time* — Figure 2 does not list it
+as persistent state, and it is re-derivable: a restarted node relearns it from the
+leader's next `AppendEntries`, and a lone leader recommits via its election
+no-op. *Appending it to the log file* — cheaper than a file replace, but it would
+still be an fsync per commit for information nobody needs after a crash.
+
+**Consequences.** After a restart a node's state machine is rebuilt only as far as
+the leader tells it, not as far as it last knew. Nothing acknowledged to a client
+depends on it (acknowledgement follows commit, which required a majority of
+durable *entries*). Throughput went from 121 to several thousand writes/s.
+
+---
+
+## ADR-011 — Configuration entries carry the whole configuration
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** ADR-004 chose single-server changes. A conf-change entry can encode a
+delta ("add node 4") or the full resulting configuration.
+
+**Decision.** The entry's `Data` is the complete `ConfState` — voters and
+learners — and the node's current configuration is simply the last conf entry in
+its log (or the snapshot's, or the founding peers). It is adopted on *append*, and
+recomputed from the log after any truncation or snapshot restore.
+
+**Rejected.** *Deltas* — compact, but a joining node replaying the log from index
+1 would never learn the founding members, and a truncated conf entry would have to
+be "undone" by inverse operations, which is where configuration bugs live.
+
+**Consequences.** A joiner needs no out-of-band bootstrap; truncation and restart
+are the same scan; the cost is a few extra bytes per change. Node *addresses* are
+not part of the configuration (the core knows IDs only); they are replicated as a
+state-machine command (`KindSetAddr`) so snapshots carry them.
+
+Alongside this: a leader refuses a configuration change until it has committed an
+entry of its own term (the thesis §4.1 bug fix), and only one change may be
+uncommitted at a time.
+
+---
+
+## ADR-012 — CheckQuorum and the "disruptive server" rule
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** `RAFT_DESIGN.md` §8 requires servers to ignore `RequestVote` while
+they have recently heard from a leader. A removed server that never learned of its
+removal keeps timing out with an ever-higher term and would otherwise depose a
+healthy leader repeatedly. A *leader* has no "heard from a leader", so the rule
+needs an equivalent.
+
+**Decision.** `Config.CheckQuorum` (on in `cerberusd`): a leader that has not heard
+from a quorum within an election timeout steps down, and while it is leader it
+ignores vote requests. Followers ignore vote requests within an election timeout of
+the last `AppendEntries`. In both cases the request is dropped *before* the
+higher-term rule runs, so it cannot move the term either.
+
+**Rejected.** *PreVote* — the more complete fix (a candidate asks "would you vote
+for me?" without bumping any term), but it is a protocol addition beyond the
+paper's §6 and the thesis' recommendation here is the lease rule. Without PreVote,
+a partitioned node that rejoins with a higher term can still cost one extra
+election; correctness is unaffected.
+
+**Consequences.** CheckQuorum is off in the simulator by default so tests can hold
+a stranded leader in its stale belief long enough to examine it
+(`TestStaleRead`); the chaos and linearizability suites randomise it.
+
+---
+
+## ADR-013 — Dependencies: gRPC and Porcupine
+
+**Status:** Accepted · 2026-11-17
+
+`google.golang.org/grpc` (and the `protobuf` module it requires) for transport,
+per ADR-008. `github.com/anishathalye/porcupine` for linearizability checking,
+imported only by `test/linz` and `test/integration` — nothing under `internal/`
+or `cmd/` depends on it. `CLAUDE.md` already named both.
+
+---
+
+## ADR-014 — Batching, pipelining and fast backup
+
+**Status:** Accepted · 2026-11-17
+
+**Decision.** Three standard optimisations, added only after every correctness
+step was green (`RAFT_DESIGN.md` §10 step 10):
+
+1. **Batching.** `Propose` appends and marks the leader dirty; `Ready()` flushes
+   one `AppendEntries` per follower. The server's driver loop handles every
+   already-queued event before draining `Ready`, so one fsync and one round of
+   messages serve every request that arrived during the previous fsync.
+2. **Pipelining.** A follower that has acknowledged our log is in *replicating*
+   state: the next message is aimed past the last one sent, without waiting for
+   its acknowledgement. A rejection drops it back to *probing*.
+3. **Fast backup.** A rejection carries `RejectIndex`/`RejectTerm`; the leader
+   skips a whole conflicting term per round trip.
+
+Messages are also capped (`MaxAppendBytes`) so a lagging follower is fed in pieces.
+
+**Consequences.** The size cap made one rule load-bearing that had been
+decorative: `commitIndex = min(leaderCommit, index of last new entry)`. Before the
+cap, no reachable schedule made `leaderCommit` exceed the last entry in a message,
+so replacing the bound with the log's last index passed every test (an equivalent
+mutant). With capped messages the same mutation fails within a few dozen seeds.
+See `DESIGN.md`.
+
+---
+
+## ADR-015 — The Raft core was written by the AI assistant, at the owner's explicit request
+
+**Status:** Accepted · 2026-11-17
+
+**Context.** `CLAUDE.md` §1 set this up as a learning project in which the owner
+writes `internal/raft/**` and the assistant builds tooling and reviews. The owner
+then asked for the project to be finished completely, without being kept in the
+loop, explicitly overriding the review-only split.
+
+**Decision.** Everything from `RAFT_DESIGN.md` §10 step 5 onward — including
+snapshots, ReadIndex, membership changes, fast backup, pipelining and every change
+to `internal/raft/**` — was implemented by the assistant. Steps 1–4 (log, skeleton,
+election, replication and the Figure 8 commit rule) are the owner's.
+
+**Consequences.** The project's *learning* goal (PRD §8) is not achieved by the
+code existing. `docs/explainers/` and `docs/SELF_CHECK.md` were written to close
+that gap, and the self-check questions are meant to be answered from memory,
+unaided, before this project is described as understood. Treat the verification
+results as evidence about the code, and the explainers as a reading list.
+
+---
 ## Template
 
 ```markdown
