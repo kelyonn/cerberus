@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -397,5 +398,25 @@ func TestCancelledWriteDoesNotLeakWaiter(t *testing.T) {
 			t.Fatalf("%d write waiter(s) leaked after the caller gave up", n)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// After the driver loop has exited, a caller whose context never fires must get
+// an error back rather than hang: do() used to wait on ctx alone, and a queued
+// op that nobody will ever run never answers.
+func TestDoAfterStopReturnsErrStopped(t *testing.T) {
+	tc := newCluster(t, 3, 0)
+	s := tc.servers[1]
+	tc.stop(1)
+
+	errc := make(chan error, 1)
+	go func() { errc <- s.do(context.Background(), func() error { return nil }) }()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, errStopped) {
+			t.Fatalf("do after Stop = %v, want errStopped", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("do after Stop hung: the caller's context is the only way out")
 	}
 }

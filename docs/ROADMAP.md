@@ -7,10 +7,11 @@ deterministic fault injection, and machine-checked linearizability. Everything i
 
 **Budget:** ~60 hours, plus the Week 0 learning sprint (7h).
 
-**Status (2026-11-17):** S1–S11, S13–S19 and S21 are built and green (`make test`,
-`make determinism`, `make integration`). Open: S12 (no real bug writeup yet), S20
-(soak running), S22 (only BUG-001, a checker bug), S23 (learning self-check and the
-PRD §7 verification are not done).
+**Status (2026-12-11):** S1–S11, S13–S19 and S21 are built and green (`make test`,
+`make determinism`, `make integration`, staticcheck). BUG-001..003 are written up in
+`DESIGN.md`. Open: S20 (soak restarted 2026-12-11, result pending) and S23 (learning
+self-check and the PRD §7 verification are not done). Whether S12/S22 are met depends
+on whether BUG-002/003 count as real correctness bugs per PRD §7.5.
 
 Organised as **sessions**, not days — placements make the calendar lumpy, so work
 in whatever blocks appear. Hours listed are for the consensus core; supporting work

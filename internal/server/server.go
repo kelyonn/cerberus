@@ -98,6 +98,7 @@ type Server struct {
 	tr   *transport.GRPC
 
 	ops     chan func()
+	done    chan struct{}           // closed when the driver loop exits; do() stops waiting on it
 	waiters map[uint64]*writeWaiter // log index -> waiter; driver goroutine only
 	reads   map[uint64]*readWaiter  // read id -> waiter;   driver goroutine only
 	nextRd  uint64
@@ -161,6 +162,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg:     cfg,
 		ops:     make(chan func(), 1024),
+		done:    make(chan struct{}),
 		waiters: make(map[uint64]*writeWaiter),
 		reads:   make(map[uint64]*readWaiter),
 		kv:      store.New(),
@@ -249,6 +251,7 @@ func (s *Server) Start() error {
 	go func() { defer s.wg.Done(); _ = s.grpcSrv.Serve(lis) }()
 	go func() {
 		defer s.wg.Done()
+		defer close(s.done)
 		if err := s.run(ctx); err != nil {
 			s.setErr(err)
 			s.log.Error("driver loop stopped", "err", err)
@@ -540,19 +543,33 @@ func (s *Server) publishStatus() {
 
 // --- running work on the driver goroutine -----------------------------------
 
-// do runs f on the driver goroutine and returns its error.
+var errStopped = errors.New("server stopped")
+
+// do runs f on the driver goroutine and returns its error. It gives up with
+// errStopped once the driver loop has exited, because an op queued after that
+// is never run and would otherwise wait on the caller's context alone.
 func (s *Server) do(ctx context.Context, f func() error) error {
 	done := make(chan error, 1)
 	select {
 	case s.ops <- func() { done <- f() }:
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-s.done:
+		return errStopped
 	}
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-s.done:
+		// The loop may have run f just before exiting; prefer its answer.
+		select {
+		case err := <-done:
+			return err
+		default:
+			return errStopped
+		}
 	}
 }
 
