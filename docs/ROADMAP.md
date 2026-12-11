@@ -9,8 +9,9 @@ deterministic fault injection, and machine-checked linearizability. Everything i
 
 **Status (2026-12-11):** S1–S11, S13–S19 and S21 are built and green (`make test`,
 `make determinism`, `make integration`, staticcheck). BUG-001..003 are written up in
-`DESIGN.md`. Open: S20 (soak restarted 2026-12-11, result pending) and S23 (learning
-self-check and the PRD §7 verification are not done). Whether S12/S22 are met depends
+`DESIGN.md`. S20 is done: the full soak passed on 2026-12-11 (10k chaos seeds × 50k steps in
+3h18m, then 10k linearizability seeds × 6k steps in 10m, no failures). Open: S23
+(learning self-check and the PRD §7 verification are not done). Whether S12/S22 are met depends
 on whether BUG-002/003 count as real correctness bugs per PRD §7.5.
 
 Organised as **sessions**, not days — placements make the calendar lumpy, so work
@@ -225,8 +226,8 @@ real `fsync` semantics, torn writes, socket behaviour.
 ---
 
 ### S20 — Soak · **4h** 🔴
-- [ ] 10,000 seeds × 50k steps overnight
-- [ ] Triage and fix everything it finds
+- [x] 10,000 seeds × 50k steps overnight
+- [x] Triage and fix everything it finds (nothing found; passed 2026-12-11)
 
 ---
 
