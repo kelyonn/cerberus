@@ -24,7 +24,7 @@ func waitFor(t *testing.T, c *Cluster, max int, what string, cond func() bool) {
 // stableLeader runs until a leader exists and has committed in its own term.
 func stableLeader(t *testing.T, c *Cluster) uint64 {
 	t.Helper()
-	l := c.RunUntilLeader(800)
+	c.RunUntilLeader(800)
 	waitFor(t, c, 200, "leader to commit in its term", func() bool {
 		id, ok := c.Leader()
 		if !ok {
@@ -33,7 +33,7 @@ func stableLeader(t *testing.T, c *Cluster) uint64 {
 		st := c.Status(id)
 		return st.Commit > 0 && func() bool { term, _ := c.nodes[id].TermAt(st.Commit); return term == st.Term }()
 	})
-	l, _ = c.Leader()
+	l, _ := c.Leader()
 	return l
 }
 

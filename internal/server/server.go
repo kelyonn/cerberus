@@ -540,8 +540,6 @@ func (s *Server) publishStatus() {
 
 // --- running work on the driver goroutine -----------------------------------
 
-var errStopped = errors.New("server stopped")
-
 // do runs f on the driver goroutine and returns its error.
 func (s *Server) do(ctx context.Context, f func() error) error {
 	done := make(chan error, 1)
